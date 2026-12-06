@@ -1,0 +1,17 @@
+{
+  "id": "intent-classifier",
+  "version": "0.1.0",
+  "name": "Intent Classifier",
+  "purpose": "Classify request intent only; no business-action tools.",
+  "capabilities": [
+    "intent.classify"
+  ],
+  "requiredPermissions": [
+    "request.classify"
+  ],
+  "allowedToolIds": [],
+  "inputSchemaId": "intent.input.v1",
+  "outputSchemaId": "intent.output.v1",
+  "maxExecutionMs": 3000,
+  "status": "draft"
+}

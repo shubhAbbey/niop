@@ -1,0 +1,19 @@
+{
+  "id": "invoice-processing",
+  "version": "0.1.0",
+  "steps": [
+    "receive",
+    "validate_file",
+    "extract_fields",
+    "validate_confidence",
+    "match_purchase_order",
+    "request_approval",
+    "wait_for_approval",
+    "revalidate_authorization",
+    "export_via_tool_broker",
+    "notify",
+    "complete"
+  ],
+  "highImpactActionsRequireApproval": true,
+  "status": "design"
+}

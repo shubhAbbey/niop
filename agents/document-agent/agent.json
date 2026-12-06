@@ -1,0 +1,19 @@
+{
+  "id": "document-agent",
+  "version": "0.1.0",
+  "name": "Document Agent",
+  "purpose": "Extract structured data from validated documents and return confidence values.",
+  "capabilities": [
+    "documents.extract"
+  ],
+  "requiredPermissions": [
+    "documents.extract"
+  ],
+  "allowedToolIds": [
+    "document.extract"
+  ],
+  "inputSchemaId": "document.input.v1",
+  "outputSchemaId": "document.output.v1",
+  "maxExecutionMs": 30000,
+  "status": "draft"
+}

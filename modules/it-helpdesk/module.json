@@ -1,0 +1,24 @@
+{
+  "id": "it-helpdesk",
+  "version": "0.1.0",
+  "name": "IT Helpdesk",
+  "description": "Ticket intake, categorization, knowledge suggestions and routing.",
+  "capabilities": [
+    "helpdesk.ticket.create",
+    "helpdesk.ticket.read",
+    "helpdesk.ticket.assign"
+  ],
+  "requiredPermissions": [
+    "helpdesk.ticket.create",
+    "helpdesk.ticket.read",
+    "helpdesk.ticket.assign"
+  ],
+  "requiredIntegrations": [],
+  "requiredAgents": [
+    "it-support-agent"
+  ],
+  "requiredWorkflows": [
+    "it-ticket-resolution"
+  ],
+  "status": "draft"
+}

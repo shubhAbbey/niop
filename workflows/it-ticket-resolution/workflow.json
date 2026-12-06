@@ -1,0 +1,15 @@
+{
+  "id": "it-ticket-resolution",
+  "version": "0.1.0",
+  "steps": [
+    "receive_request",
+    "classify",
+    "search_knowledge",
+    "suggest_resolution",
+    "create_or_update_ticket_if_authorized",
+    "assign",
+    "notify",
+    "complete"
+  ],
+  "status": "design"
+}

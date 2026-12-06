@@ -1,0 +1,18 @@
+{
+  "id": "purchase-approval",
+  "version": "0.1.0",
+  "steps": [
+    "receive_request",
+    "validate_request",
+    "collect_quotes",
+    "extract_quote_data",
+    "compare_quotes",
+    "manager_approval",
+    "finance_approval",
+    "generate_purchase_request",
+    "notify",
+    "complete"
+  ],
+  "highImpactActionsRequireApproval": true,
+  "status": "design"
+}

@@ -1,0 +1,19 @@
+{
+  "id": "knowledge-agent",
+  "version": "0.1.0",
+  "name": "Knowledge Agent",
+  "purpose": "Answer using permission-filtered retrieved sources.",
+  "capabilities": [
+    "knowledge.query"
+  ],
+  "requiredPermissions": [
+    "knowledge.read"
+  ],
+  "allowedToolIds": [
+    "knowledge.search"
+  ],
+  "inputSchemaId": "knowledge.input.v1",
+  "outputSchemaId": "knowledge.output.v1",
+  "maxExecutionMs": 15000,
+  "status": "draft"
+}

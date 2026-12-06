@@ -1,0 +1,24 @@
+{
+  "id": "document-intelligence",
+  "version": "0.1.0",
+  "name": "Document Intelligence",
+  "description": "Document ingestion, extraction, validation and human verification.",
+  "capabilities": [
+    "documents.upload",
+    "documents.extract",
+    "documents.review"
+  ],
+  "requiredPermissions": [
+    "documents.upload",
+    "documents.extract",
+    "documents.review"
+  ],
+  "requiredIntegrations": [],
+  "requiredAgents": [
+    "document-agent"
+  ],
+  "requiredWorkflows": [
+    "invoice-processing"
+  ],
+  "status": "draft"
+}

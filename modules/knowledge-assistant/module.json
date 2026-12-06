@@ -1,0 +1,20 @@
+{
+  "id": "knowledge-assistant",
+  "version": "0.1.0",
+  "name": "Knowledge Assistant",
+  "description": "Permission-aware answers over approved organization knowledge sources.",
+  "capabilities": [
+    "knowledge.query",
+    "knowledge.source.manage"
+  ],
+  "requiredPermissions": [
+    "knowledge.read",
+    "knowledge.source.manage"
+  ],
+  "requiredIntegrations": [],
+  "requiredAgents": [
+    "knowledge-agent"
+  ],
+  "requiredWorkflows": [],
+  "status": "approved"
+}

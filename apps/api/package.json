@@ -1,0 +1,20 @@
+{
+  "name": "@niop/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@niop/core-contracts": "workspace:*",
+    "@niop/authorization": "workspace:*",
+    "@niop/module-sdk": "workspace:*",
+    "@niop/agent-sdk": "workspace:*",
+    "@niop/workflow-sdk": "workspace:*",
+    "@niop/storage-ports": "workspace:*",
+    "@niop/platform-orchestrator": "workspace:*"
+  }
+}
