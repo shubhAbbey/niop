@@ -14,6 +14,8 @@ export type {
 };
 
 export * from "./identity.js";
+export * from "./rbac.js";
+export * from "./policy.js";
 
 export interface AuthorizationPort {
   can(context: TenantContext, permission: string, resourceTenantId: string): Promise<AuthorizationDecision>;

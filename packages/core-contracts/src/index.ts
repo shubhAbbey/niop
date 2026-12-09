@@ -193,7 +193,66 @@ export interface PolicyEvaluationContext {
   readonly resourceId?: Identifier;
   readonly resourceTenantId: Identifier;
   readonly riskLevel?: RiskLevel;
+  readonly mfaAssurance?: MfaAssuranceStatus;
+  readonly requestedBy?: Identifier;
+  readonly approverId?: Identifier;
+  readonly allowSelfApproval?: boolean;
+  readonly targetScopeType?: RoleAssignmentScopeType;
+  readonly targetScopeId?: Identifier;
   readonly attributes?: Readonly<Record<string, unknown>>;
+}
+
+export type RoleScope = "platform" | "tenant" | "module";
+export type RoleStatus = "active" | "deprecated";
+export type RoleAssignmentScopeType = "platform" | "tenant" | "module" | "resource";
+
+export interface RoleDefinition {
+  readonly id: Identifier;
+  readonly scope: RoleScope;
+  readonly tenantId?: Identifier;
+  readonly name: string;
+  readonly description: string;
+  readonly isSystem: boolean;
+  readonly status: RoleStatus;
+}
+
+export interface PermissionDefinition {
+  readonly id: string;
+  readonly resource: string;
+  readonly action: string;
+  readonly description: string;
+  readonly scopeRules?: readonly RoleAssignmentScopeType[];
+}
+
+export interface RolePermission {
+  readonly roleId: Identifier;
+  readonly permissionId: string;
+  readonly resourceTypeScope?: string;
+}
+
+export interface RoleAssignment {
+  readonly id: Identifier;
+  readonly tenantId?: Identifier;
+  readonly userId: Identifier;
+  readonly roleId: Identifier;
+  readonly scopeType: RoleAssignmentScopeType;
+  readonly scopeId?: Identifier;
+  readonly assignedBy: Identifier;
+  readonly assignedAt: IsoTimestamp;
+  readonly expiresAt?: IsoTimestamp;
+  readonly revokedAt?: IsoTimestamp;
+}
+
+export interface PolicyRule {
+  readonly id: string;
+  readonly effect: "allow" | "deny" | "require_approval";
+  readonly actions?: readonly string[];
+  readonly resourceTypes?: readonly string[];
+  readonly riskLevels?: readonly RiskLevel[];
+  readonly channels?: readonly string[];
+  readonly requireMfaForRoles?: readonly string[];
+  readonly obligations?: readonly string[];
+  readonly reason?: string;
 }
 
 export interface PolicyEvaluatorPort {

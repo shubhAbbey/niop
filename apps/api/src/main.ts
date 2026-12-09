@@ -4,13 +4,15 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   assertDevelopmentSimulatorAllowed,
-  DenyByDefaultAuthorization,
+  ContextualPolicyEvaluator,
   DevelopmentSimulatorIdentityProvider,
   IdentityAuthenticationPipeline,
   InMemoryChannelInstallationBinding,
   InMemoryExternalIdentityResolver,
   InMemoryMfaStatusProvider,
+  InMemoryRbacDirectory,
   mapIdentityReasonToApiErrorCode,
+  RbacAuthorizationService,
   TrustedTenantContextResolver,
   type ChannelInstallationBindingPort,
   type DetailedTenantContextResolverPort,
@@ -21,6 +23,7 @@ import { InMemoryWorkflowState, type WorkflowExecution, type WorkflowStatePort }
 import {
   createApiErrorEnvelope,
   findForbiddenSecurityFields,
+  type AuthorizationServicePort,
   type ExternalIdentityResolverPort,
   type IdentityCredentialInput,
   type IdentityProviderPort,
@@ -44,6 +47,7 @@ export interface NiopApiOptions {
   readonly tenantContextResolver?: DetailedTenantContextResolverPort;
   readonly channelInstallationBinding?: ChannelInstallationBindingPort;
   readonly mfaStatusProvider?: MfaStatusProviderPort;
+  readonly authorizationService?: AuthorizationServicePort;
   readonly entitledTenants?: ReadonlySet<string>;
   readonly grants?: Map<string, Set<string>>;
   readonly workflowState?: WorkflowStatePort;
@@ -136,6 +140,74 @@ function createDefaultDevTenantResolver(): TrustedTenantContextResolver {
       },
     ],
     serverAssignedRoles: ["employee"],
+  });
+}
+
+function buildDefaultAuthorizationService(
+  grants: Map<string, Set<string>>,
+  entitledTenants: ReadonlySet<string>
+): AuthorizationServicePort {
+  const rbac = new InMemoryRbacDirectory({
+    permissions: [
+      {
+        id: "knowledge.read",
+        resource: "knowledge",
+        action: "read",
+        description: "Read tenant-scoped knowledge sources",
+      },
+    ],
+  });
+
+  let grantIndex = 0;
+  for (const [composite, permissions] of grants.entries()) {
+    const separator = composite.indexOf(":");
+    if (separator <= 0 || separator === composite.length - 1) continue;
+    const tenantId = composite.slice(0, separator);
+    const userId = composite.slice(separator + 1);
+    const roleId = `role_grant_${grantIndex++}`;
+
+    rbac.registerRole({
+      id: roleId,
+      scope: "tenant",
+      tenantId,
+      name: `Tenant Grant Role ${grantIndex}`,
+      description: "Scoped demo role grant",
+      isSystem: false,
+      status: "active",
+    });
+
+    for (const permId of permissions) {
+      if (!rbac.getPermission(permId)) {
+        const [resource = permId, action = "execute"] = permId.split(".");
+        rbac.registerPermission({
+          id: permId,
+          resource,
+          action,
+          description: `Registered permission ${permId}`,
+        });
+      }
+      rbac.grantRolePermission({ roleId, permissionId: permId });
+    }
+
+    rbac.assignRole({
+      id: `ra_${roleId}`,
+      tenantId,
+      userId,
+      roleId,
+      scopeType: "tenant",
+      assignedBy: "system_bootstrap",
+      assignedAt: "2026-12-01T00:00:00Z",
+    });
+  }
+
+  return new RbacAuthorizationService({
+    rbac,
+    policyEvaluator: new ContextualPolicyEvaluator(),
+    entitlementService: {
+      async isEntitled(tenantId: string) {
+        return entitledTenants.has(tenantId);
+      },
+    },
   });
 }
 
@@ -234,7 +306,8 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
     (isProduction ? new Map() : new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]));
   const entitledTenants =
     options.entitledTenants ?? (isProduction ? new Set() : new Set(["org_demo"]));
-  const auth = new DenyByDefaultAuthorization(grants);
+  const authorizationService =
+    options.authorizationService ?? buildDefaultAuthorizationService(grants, entitledTenants);
   const workflowState = options.workflowState ?? new InMemoryWorkflowState();
   const demoBrand: OrganizationBrand = {
     organizationName: "Demo Organization",
@@ -377,17 +450,25 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
       });
     }
 
-    const organizationEntitled = entitledTenants.has(context.tenantId);
-    if (!organizationEntitled) {
-      return json(res, 403, {
-        status: "denied",
-        requestId: incoming.requestId,
-        message: `${demoBrand.assistantName}: This capability is not enabled for your organization. Please contact your administrator.`,
-      });
-    }
-
-    const decision = await auth.can(context, "knowledge.read", context.tenantId);
+    const decision = await authorizationService.authorize({
+      tenantContext: context,
+      action: "knowledge.read",
+      resourceType: "knowledge_base",
+      resourceTenantId: context.tenantId,
+      mfaAssurance: authResult.mfaStatus,
+      attributes: {
+        moduleId: "knowledge-assistant",
+        capability: "knowledge.query",
+      },
+    });
     if (!decision.allowed) {
+      if (decision.reasonCode === "capability_not_enabled") {
+        return json(res, 403, {
+          status: "denied",
+          requestId: incoming.requestId,
+          message: `${demoBrand.assistantName}: This capability is not enabled for your organization. Please contact your administrator.`,
+        });
+      }
       return json(res, 403, {
         status: "denied",
         requestId: incoming.requestId,

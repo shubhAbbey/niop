@@ -2,10 +2,14 @@ import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { describe, it, expect, vi } from "vitest";
 import {
+  ContextualPolicyEvaluator,
   DevelopmentSimulatorIdentityProvider,
   InMemoryChannelInstallationBinding,
   InMemoryExternalIdentityResolver,
+  InMemoryMfaStatusProvider,
+  InMemoryRbacDirectory,
   ProviderNeutralIdentityProvider,
+  RbacAuthorizationService,
   TrustedTenantContextResolver,
   type DetailedTenantContextResolverPort,
 } from "@niop/authorization";
@@ -724,5 +728,117 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
     const [ctx] = onExecution.mock.calls[0] as unknown as [{ tenantId: string; actorId: string }];
     expect(ctx.tenantId).toBe("org_injected");
     expect(ctx.actorId).toBe("u_custom");
+  });
+
+  it("enforces M1-03 RBAC, independent entitlement, and contextual MFA policy at the API boundary", async () => {
+    // 1. Entitled tenant, missing RBAC permission -> denied, execution = 0
+    const noPermApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      entitledTenants: new Set(["org_demo"]),
+      grants: new Map(),
+    });
+    const noPermRes = await invokeApi(noPermApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(noPermRes.status).toBe(403);
+    expect(noPermRes.body.status).toBe("denied");
+    expect(String(noPermRes.body.message)).toContain("do not have permission");
+    expect(noPermApi.onExecution).not.toHaveBeenCalled();
+
+    // 2. Active RBAC permission, unentitled tenant -> denied, execution = 0
+    const unentitledApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      entitledTenants: new Set(),
+      grants: new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]),
+    });
+    const unentitledRes = await invokeApi(unentitledApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(unentitledRes.status).toBe(403);
+    expect(unentitledRes.body.status).toBe("denied");
+    expect(String(unentitledRes.body.message)).toContain("not enabled for your organization");
+    expect(unentitledApi.onExecution).not.toHaveBeenCalled();
+
+    // 3. Injected M1-03 RbacAuthorizationService enforces privileged MFA policy -> denies unverified, allows verified
+    const rbac = new InMemoryRbacDirectory({
+      permissions: [{ id: "knowledge.read", resource: "knowledge", action: "read", description: "Read knowledge" }],
+      roles: [
+        {
+          id: "role_priv_reader",
+          scope: "tenant",
+          tenantId: "org_demo",
+          name: "Privileged Reader",
+          description: "Requires MFA",
+          isSystem: false,
+          status: "active",
+        },
+      ],
+      rolePermissions: [{ roleId: "role_priv_reader", permissionId: "knowledge.read" }],
+      assignments: [
+        {
+          id: "ra_demo_priv",
+          tenantId: "org_demo",
+          userId: "user_demo",
+          roleId: "role_priv_reader",
+          scopeType: "tenant",
+          assignedBy: "u_admin",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+      ],
+    });
+    const mfaProvider = new InMemoryMfaStatusProvider();
+    mfaProvider.setAssurance("user_demo", "none");
+
+    const policyApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      mfaStatusProvider: mfaProvider,
+      authorizationService: new RbacAuthorizationService({
+        rbac,
+        policyEvaluator: new ContextualPolicyEvaluator([
+          { id: "rule_priv_mfa", effect: "allow", requireMfaForRoles: ["role_priv_reader"] },
+        ]),
+        entitlementService: { isEntitled: async (tenantId) => tenantId === "org_demo" },
+      }),
+    });
+
+    const mfaDenied = await invokeApi(policyApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(mfaDenied.status).toBe(403);
+    expect(policyApi.onExecution).not.toHaveBeenCalled();
+
+    mfaProvider.setAssurance("user_demo", "verified");
+    const mfaAllowed = await invokeApi(policyApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(mfaAllowed.status).toBe(200);
+    expect(policyApi.onExecution).toHaveBeenCalledTimes(1);
   });
 });

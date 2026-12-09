@@ -16,6 +16,11 @@ import {
   type ToolExecutionBrokerPort,
   type ToolExecutionRequest,
   type ToolExecutionResult,
+  type RoleDefinition,
+  type PermissionDefinition,
+  type RolePermission,
+  type RoleAssignment,
+  type PolicyRule,
 } from "./index.js";
 
 describe("core contracts", () => {
@@ -133,6 +138,37 @@ describe("core contracts", () => {
       idempotencyKey: "idem-1",
     };
     const toolRes: ToolExecutionResult = { status: "denied", reasonCode: "permission_denied" };
+    const roleDef: RoleDefinition = {
+      id: "role_emp",
+      scope: "tenant",
+      tenantId: "t1",
+      name: "Employee",
+      description: "Standard tenant member",
+      isSystem: true,
+      status: "active",
+    };
+    const permDef: PermissionDefinition = {
+      id: "docs.read",
+      resource: "docs",
+      action: "read",
+      description: "Read docs",
+      scopeRules: ["tenant", "resource"],
+    };
+    const rolePerm: RolePermission = { roleId: "role_emp", permissionId: "docs.read" };
+    const assignment: RoleAssignment = {
+      id: "ra_1",
+      tenantId: "t1",
+      userId: "u1",
+      roleId: "role_emp",
+      scopeType: "tenant",
+      assignedBy: "admin_1",
+      assignedAt: "2026-12-09T00:00:00Z",
+    };
+    const policyRule: PolicyRule = {
+      id: "rule_mfa",
+      effect: "deny",
+      requireMfaForRoles: ["role_admin"],
+    };
 
     expect(envelope.attachmentRefs).toEqual([]);
     expect(principal.mfaStatus).toBe("verified");
@@ -145,5 +181,10 @@ describe("core contracts", () => {
     expect(toolBrokerRef).toBeUndefined();
     expect(toolReq.idempotencyKey).toBe("idem-1");
     expect(toolRes.status).toBe("denied");
+    expect(roleDef.scope).toBe("tenant");
+    expect(permDef.id).toBe("docs.read");
+    expect(rolePerm.roleId).toBe("role_emp");
+    expect(assignment.scopeType).toBe("tenant");
+    expect(policyRule.id).toBe("rule_mfa");
   });
 });
