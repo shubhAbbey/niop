@@ -1,10 +1,11 @@
-import type { AuthorizationDecision, TenantContext } from "@niop/core-contracts";
+import type { AuthorizationDecision, RequestEnvelope, TenantContext } from "@niop/core-contracts";
 
 export interface ClassifiedIntent {
   capability: string;
   moduleId: string;
   confidence: number;
 }
+
 export interface OrchestratorPorts {
   classify(text: string): Promise<ClassifiedIntent | undefined>;
   isEntitled(tenantId: string, moduleId: string, capability: string): Promise<boolean>;
@@ -14,10 +15,15 @@ export interface OrchestratorPorts {
   execute(context: TenantContext, intent: ClassifiedIntent): Promise<{ executionId: string }>;
   recordDenied(context: TenantContext, reason: string): Promise<void>;
 }
+
 export type OrchestrationResult =
   | { status: "denied"; reason: string }
   | { status: "needs_clarification" }
   | { status: "accepted"; executionId: string };
+
+export interface RequestGatewayPort {
+  accept(envelope: RequestEnvelope, rawCredential: unknown): Promise<OrchestrationResult>;
+}
 
 /**
  * Platform-controlled request orchestration. The classifier has no action tools.

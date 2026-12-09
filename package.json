@@ -5,7 +5,8 @@
   "packageManager": "pnpm@9.15.0",
   "scripts": {
     "build": "pnpm -r build",
-    "test": "pnpm -r test",
+    "test": "pnpm -r test && pnpm test:architecture",
+    "test:architecture": "vitest run tests/architecture.test.ts",
     "typecheck": "pnpm -r typecheck",
     "dev": "pnpm --filter @niop/api dev"
   },
