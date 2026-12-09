@@ -1,4 +1,8 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { describe, it, expect, vi } from "vitest";
 import {
@@ -840,5 +844,81 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
     });
     expect(mfaAllowed.status).toBe(200);
     expect(policyApi.onExecution).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces @niop/authorization package export boundary and blocks internal sealing imports", () => {
+    const apiSrcDir = path.dirname(fileURLToPath(import.meta.url));
+    const apiPkgDir = path.resolve(apiSrcDir, "..");
+    const repoRoot = path.resolve(apiPkgDir, "../..");
+    const authPkgDir = path.join(repoRoot, "packages", "authorization");
+
+    // 1. Inspect package.json "exports" map and compiled build/declaration artifacts.
+    const authManifest = JSON.parse(
+      fs.readFileSync(path.join(authPkgDir, "package.json"), "utf8")
+    ) as { exports?: Record<string, unknown> };
+    expect(Object.keys(authManifest.exports ?? {})).toEqual(["."]);
+
+    const distDir = path.join(authPkgDir, "dist");
+    if (!fs.existsSync(path.join(distDir, "index.js"))) {
+      const tscPath = path.join(repoRoot, "node_modules", "typescript", "bin", "tsc");
+      execFileSync(process.execPath, [tscPath, "-p", "tsconfig.json"], { cwd: authPkgDir });
+    }
+
+    for (const dtsName of ["index.d.ts", "identity.d.ts", "rbac.d.ts", "trusted-context.d.ts"]) {
+      const dtsContent = fs.readFileSync(path.join(distDir, dtsName), "utf8");
+      expect(dtsContent).not.toContain("sealVerifiedAuthenticationResult");
+    }
+    const distIndexJs = fs.readFileSync(path.join(distDir, "index.js"), "utf8");
+    expect(distIndexJs).not.toContain("sealVerifiedAuthenticationResult");
+
+    // 2. Verify actual Node ESM consumer resolution from apps/api enforces "exports" strictly.
+    const probeScript = `
+      const rootMod = await import("@niop/authorization");
+      const rootExports = Object.keys(rootMod);
+      const blocked = {};
+      for (const spec of [
+        "@niop/authorization/trusted-context",
+        "@niop/authorization/trusted-context.js",
+        "@niop/authorization/dist/trusted-context.js",
+        "@niop/authorization/src/trusted-context.ts",
+        "@niop/authorization/identity",
+        "@niop/authorization/dist/identity.js",
+        "@niop/authorization/rbac"
+      ]) {
+        try {
+          await import(spec);
+          blocked[spec] = "UNEXPECTED_SUCCESS";
+        } catch (err) {
+          blocked[spec] = err && typeof err === "object" ? err.code : String(err);
+        }
+      }
+      console.log(JSON.stringify({
+        hasDerive: typeof rootMod.deriveAssignRoleActorContext === "function",
+        hasSeal: rootExports.includes("sealVerifiedAuthenticationResult"),
+        hasClaim: rootExports.includes("claimVerifiedAssignRoleActorRegistrar"),
+        hasRead: rootExports.includes("readVerifiedAssignRoleActor"),
+        blocked
+      }));
+    `;
+
+    const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+      cwd: apiPkgDir,
+      encoding: "utf8",
+    });
+    const probe = JSON.parse(stdout) as {
+      hasDerive: boolean;
+      hasSeal: boolean;
+      hasClaim: boolean;
+      hasRead: boolean;
+      blocked: Record<string, string>;
+    };
+
+    expect(probe.hasDerive).toBe(true);
+    expect(probe.hasSeal).toBe(false);
+    expect(probe.hasClaim).toBe(false);
+    expect(probe.hasRead).toBe(false);
+    for (const code of Object.values(probe.blocked)) {
+      expect(code).toBe("ERR_PACKAGE_PATH_NOT_EXPORTED");
+    }
   });
 });

@@ -2,11 +2,24 @@ import type {
   AuthorizationDecision,
   AuthorizationServicePort,
   EntitlementServicePort,
+  Identifier,
   PolicyEvaluationContext,
   PolicyEvaluatorPort,
   PolicyRule,
 } from "@niop/core-contracts";
 import type { RbacDirectoryPort } from "./rbac.js";
+
+export interface ExceptionalSelfApprovalPolicy {
+  readonly id: string;
+  readonly action: string;
+  readonly authorizedActorIds: readonly Identifier[];
+  readonly reason: string;
+}
+
+export interface ContextualPolicyEvaluatorOptions {
+  readonly rules?: readonly PolicyRule[];
+  readonly exceptionalSelfApprovalPolicies?: readonly ExceptionalSelfApprovalPolicy[];
+}
 
 function matchesRule(rule: PolicyRule, input: PolicyEvaluationContext): boolean {
   if (rule.actions && rule.actions.length > 0 && !rule.actions.includes(input.action)) {
@@ -37,15 +50,26 @@ function matchesRule(rule: PolicyRule, input: PolicyEvaluationContext): boolean 
 }
 
 /**
- * Contextual policy evaluator enforcing tenant isolation, separation of duties
- * (no self-approval by default), privileged MFA assurance, risk-level approval
- * defaults, and explicit deny-overrides-allow rules.
+ * Contextual policy evaluator enforcing tenant isolation, server-derived
+ * approver identity, separation of duties (no caller-controlled self-approval
+ * bypass), privileged MFA assurance, risk-level approval defaults, and explicit
+ * deny-overrides-allow rules.
  */
 export class ContextualPolicyEvaluator implements PolicyEvaluatorPort {
   private readonly rules: readonly PolicyRule[];
+  private readonly exceptionalSelfApprovalPolicies: readonly ExceptionalSelfApprovalPolicy[];
 
-  constructor(rules: readonly PolicyRule[] = []) {
-    this.rules = rules.map((r) => structuredClone(r));
+  constructor(rulesOrOptions: readonly PolicyRule[] | ContextualPolicyEvaluatorOptions = []) {
+    if (Array.isArray(rulesOrOptions)) {
+      this.rules = rulesOrOptions.map((r) => structuredClone(r));
+      this.exceptionalSelfApprovalPolicies = [];
+    } else {
+      const opts = rulesOrOptions as ContextualPolicyEvaluatorOptions;
+      this.rules = (opts.rules ?? []).map((r) => structuredClone(r));
+      this.exceptionalSelfApprovalPolicies = (opts.exceptionalSelfApprovalPolicies ?? []).map((p) =>
+        structuredClone(p)
+      );
+    }
   }
 
   async evaluate(input: PolicyEvaluationContext): Promise<AuthorizationDecision> {
@@ -68,25 +92,55 @@ export class ContextualPolicyEvaluator implements PolicyEvaluatorPort {
       };
     }
 
-    // Separation of duties: requester cannot approve/review their own action unless explicitly allowed.
-    if (input.requestedBy !== undefined) {
-      const decider = input.approverId ?? tenantContext.actorId;
-      if (!decider.trim() || (decider === input.requestedBy && input.allowSelfApproval !== true)) {
-        return {
-          allowed: false,
-          reason: "self_approval_forbidden",
-          reasonCode: "permission_denied",
-          policyIds: ["builtin:separation_of_duties"],
-        };
-      }
+    // Reject untrusted/forged approverId or caller-supplied self-approval flags even from untyped callers.
+    const rawInput = input as unknown as Record<string, unknown>;
+    if ("approverId" in rawInput && rawInput.approverId !== undefined) {
+      return {
+        allowed: false,
+        reason: "forged_approver_identity_forbidden",
+        reasonCode: "permission_denied",
+        policyIds: ["builtin:separation_of_duties"],
+      };
+    }
+    if ("allowSelfApproval" in rawInput || "allowSelfApproval" in (input.attributes ?? {})) {
+      return {
+        allowed: false,
+        reason: "caller_self_approval_bypass_forbidden",
+        reasonCode: "permission_denied",
+        policyIds: ["builtin:separation_of_duties"],
+      };
+    }
+
+    // Separation of duties: approver identity is strictly derived from authenticated tenantContext.actorId.
+    const exceptionalMatch =
+      input.requestedBy !== undefined && tenantContext.actorId === input.requestedBy
+        ? this.exceptionalSelfApprovalPolicies.find(
+            (policy) =>
+              policy.action === input.action &&
+              policy.authorizedActorIds.includes(tenantContext.actorId)
+          )
+        : undefined;
+
+    if (input.requestedBy !== undefined && tenantContext.actorId === input.requestedBy && !exceptionalMatch) {
+      return {
+        allowed: false,
+        reason: "self_approval_forbidden",
+        reasonCode: "permission_denied",
+        policyIds: ["builtin:separation_of_duties"],
+      };
     }
 
     const activeRoles = Array.isArray(input.attributes?.activeRoleIds)
-      ? (input.attributes.activeRoleIds.filter((r): r is string => typeof r === "string"))
+      ? input.attributes.activeRoleIds.filter((r): r is string => typeof r === "string")
       : tenantContext.roles;
 
     const matchedPolicyIds: string[] = [];
     const obligations = new Set<string>();
+    if (exceptionalMatch) {
+      matchedPolicyIds.push(exceptionalMatch.id);
+      obligations.add("exceptional_self_approval_audited");
+    }
+
     let requiresApproval = input.riskLevel === "high_impact";
     if (requiresApproval) {
       matchedPolicyIds.push("builtin:high_impact_approval");

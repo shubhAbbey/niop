@@ -16,6 +16,49 @@ import type {
   TenantContextResolverPort,
   TenantMembership,
 } from "@niop/core-contracts";
+import {
+  claimVerifiedAssignRoleActorRegistrar,
+  type AssignRoleActorContext,
+} from "./trusted-context.js";
+
+interface VerifiedAuthenticationSnapshot {
+  readonly actorId: Identifier;
+  readonly tenantId: Identifier;
+  readonly channel: string;
+  readonly correlationId: Identifier;
+  readonly provider: string;
+  readonly subject: string;
+}
+
+const verifiedAuthenticationResults = new WeakMap<object, VerifiedAuthenticationSnapshot>();
+const mintAssignRoleActorContext = claimVerifiedAssignRoleActorRegistrar();
+
+function sealVerifiedAuthenticationResult(
+  result: Extract<IdentityAuthenticationResult, { authenticated: true }>
+): void {
+  if (
+    result.principal.status !== "active" ||
+    result.externalIdentity.status !== "active" ||
+    !result.principal.actorId.trim() ||
+    !result.tenantContext.actorId.trim() ||
+    result.tenantContext.actorId !== result.principal.actorId ||
+    !result.tenantContext.tenantId.trim()
+  ) {
+    throw new Error("untrusted_authentication_context");
+  }
+
+  verifiedAuthenticationResults.set(
+    result,
+    Object.freeze({
+      actorId: result.tenantContext.actorId,
+      tenantId: result.tenantContext.tenantId,
+      channel: result.tenantContext.channel,
+      correlationId: result.tenantContext.correlationId,
+      provider: result.principal.provider,
+      subject: result.principal.subject,
+    })
+  );
+}
 
 export type IdentityResolutionReasonCode =
   | "authentication_required"
@@ -591,19 +634,61 @@ export class IdentityAuthenticationPipeline {
         return { authenticated: false, reasonCode: tenantOutcome.reasonCode };
       }
 
+      const resolvedContext = tenantOutcome.context;
+      if (
+        typeof resolvedContext.tenantId !== "string" ||
+        !resolvedContext.tenantId.trim() ||
+        typeof resolvedContext.actorId !== "string" ||
+        !resolvedContext.actorId.trim() ||
+        resolvedContext.actorId !== principal.actorId
+      ) {
+        return { authenticated: false, reasonCode: "tenant_mapping_ambiguous" };
+      }
+
       const mfaStatus = this.ports.mfaStatusProvider
         ? await this.ports.mfaStatusProvider.getAssurance(principal)
         : principal.mfaStatus;
 
-      return {
+      const authResult: Extract<IdentityAuthenticationResult, { authenticated: true }> = {
         authenticated: true,
         principal,
         externalIdentity,
-        tenantContext: tenantOutcome.context,
+        tenantContext: resolvedContext,
         mfaStatus,
       };
+      sealVerifiedAuthenticationResult(authResult);
+      return authResult;
     } catch {
       return { authenticated: false, reasonCode: "provider_unavailable" };
     }
   }
+}
+
+/**
+ * Derives an unforgeable, frozen AssignRoleActorContext strictly from a
+ * verified IdentityAuthenticationPipeline result.
+ */
+export function deriveAssignRoleActorContext(
+  authResult: IdentityAuthenticationResult
+): AssignRoleActorContext {
+  if (
+    typeof authResult !== "object" ||
+    authResult === null ||
+    !verifiedAuthenticationResults.has(authResult) ||
+    authResult.authenticated !== true
+  ) {
+    throw new Error("untrusted_authentication_context");
+  }
+
+  const snapshot = verifiedAuthenticationResults.get(authResult);
+  if (!snapshot) {
+    throw new Error("untrusted_authentication_context");
+  }
+
+  return mintAssignRoleActorContext({
+    actorId: snapshot.actorId,
+    tenantId: snapshot.tenantId,
+    channel: snapshot.channel,
+    correlationId: snapshot.correlationId,
+  });
 }

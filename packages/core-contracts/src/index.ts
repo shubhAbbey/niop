@@ -195,8 +195,6 @@ export interface PolicyEvaluationContext {
   readonly riskLevel?: RiskLevel;
   readonly mfaAssurance?: MfaAssuranceStatus;
   readonly requestedBy?: Identifier;
-  readonly approverId?: Identifier;
-  readonly allowSelfApproval?: boolean;
   readonly targetScopeType?: RoleAssignmentScopeType;
   readonly targetScopeId?: Identifier;
   readonly attributes?: Readonly<Record<string, unknown>>;

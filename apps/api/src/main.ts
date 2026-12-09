@@ -147,8 +147,9 @@ function buildDefaultAuthorizationService(
   grants: Map<string, Set<string>>,
   entitledTenants: ReadonlySet<string>
 ): AuthorizationServicePort {
-  const rbac = new InMemoryRbacDirectory({
-    permissions: [
+  const permissions = new Map<string, { id: string; resource: string; action: string; description: string }>([
+    [
+      "knowledge.read",
       {
         id: "knowledge.read",
         resource: "knowledge",
@@ -156,17 +157,37 @@ function buildDefaultAuthorizationService(
         description: "Read tenant-scoped knowledge sources",
       },
     ],
-  });
+  ]);
+
+  const roles: Array<{
+    id: string;
+    scope: "tenant";
+    tenantId: string;
+    name: string;
+    description: string;
+    isSystem: boolean;
+    status: "active";
+  }> = [];
+  const rolePermissions: Array<{ roleId: string; permissionId: string }> = [];
+  const assignments: Array<{
+    id: string;
+    tenantId: string;
+    userId: string;
+    roleId: string;
+    scopeType: "tenant";
+    assignedBy: string;
+    assignedAt: string;
+  }> = [];
 
   let grantIndex = 0;
-  for (const [composite, permissions] of grants.entries()) {
+  for (const [composite, grantedPerms] of grants.entries()) {
     const separator = composite.indexOf(":");
     if (separator <= 0 || separator === composite.length - 1) continue;
     const tenantId = composite.slice(0, separator);
     const userId = composite.slice(separator + 1);
     const roleId = `role_grant_${grantIndex++}`;
 
-    rbac.registerRole({
+    roles.push({
       id: roleId,
       scope: "tenant",
       tenantId,
@@ -176,20 +197,20 @@ function buildDefaultAuthorizationService(
       status: "active",
     });
 
-    for (const permId of permissions) {
-      if (!rbac.getPermission(permId)) {
+    for (const permId of grantedPerms) {
+      if (!permissions.has(permId)) {
         const [resource = permId, action = "execute"] = permId.split(".");
-        rbac.registerPermission({
+        permissions.set(permId, {
           id: permId,
           resource,
           action,
           description: `Registered permission ${permId}`,
         });
       }
-      rbac.grantRolePermission({ roleId, permissionId: permId });
+      rolePermissions.push({ roleId, permissionId: permId });
     }
 
-    rbac.assignRole({
+    assignments.push({
       id: `ra_${roleId}`,
       tenantId,
       userId,
@@ -199,6 +220,13 @@ function buildDefaultAuthorizationService(
       assignedAt: "2026-12-01T00:00:00Z",
     });
   }
+
+  const rbac = new InMemoryRbacDirectory({
+    permissions: [...permissions.values()],
+    roles,
+    rolePermissions,
+    assignments,
+  });
 
   return new RbacAuthorizationService({
     rbac,

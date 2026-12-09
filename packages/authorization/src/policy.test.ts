@@ -1,7 +1,11 @@
 import { describe, it, expect } from "vitest";
-import type { TenantContext } from "@niop/core-contracts";
+import type { PolicyEvaluationContext, TenantContext } from "@niop/core-contracts";
 import { InMemoryRbacDirectory } from "./rbac.js";
-import { ContextualPolicyEvaluator, RbacAuthorizationService } from "./policy.js";
+import {
+  ContextualPolicyEvaluator,
+  RbacAuthorizationService,
+  type ContextualPolicyEvaluatorOptions,
+} from "./policy.js";
 
 describe("M1-03 ContextualPolicyEvaluator & RbacAuthorizationService", () => {
   const approverCtx: TenantContext = {
@@ -16,6 +20,7 @@ describe("M1-03 ContextualPolicyEvaluator & RbacAuthorizationService", () => {
     entitled?: boolean;
     denyChannel?: string;
     mfaRoles?: string[];
+    exceptionalSelfApprovalPolicies?: ContextualPolicyEvaluatorOptions["exceptionalSelfApprovalPolicies"];
   } = {}) {
     const rbac = new InMemoryRbacDirectory({
       permissions: [
@@ -84,7 +89,10 @@ describe("M1-03 ContextualPolicyEvaluator & RbacAuthorizationService", () => {
 
     return new RbacAuthorizationService({
       rbac,
-      policyEvaluator: new ContextualPolicyEvaluator(rules),
+      policyEvaluator: new ContextualPolicyEvaluator({
+        rules,
+        exceptionalSelfApprovalPolicies: options.exceptionalSelfApprovalPolicies,
+      }),
       entitlementService:
         options.entitled === undefined
           ? undefined
@@ -96,31 +104,100 @@ describe("M1-03 ContextualPolicyEvaluator & RbacAuthorizationService", () => {
     });
   }
 
-  it("enforces separation of duties and denies self-approval even when actor holds approval permission", async () => {
+  it("derives approver from authenticated actor context and blocks forged approverId and caller self-approval bypass", async () => {
     const service = makeService();
 
+    // Self-approval denied by default.
     const selfApproval = await service.authorize({
       tenantContext: approverCtx,
       action: "workflow.approve",
       resourceTenantId: "tenant_a",
       requestedBy: "u_manager",
-      approverId: "u_manager",
       riskLevel: "high_impact",
     });
     expect(selfApproval.allowed).toBe(false);
     expect(selfApproval.reason).toBe("self_approval_forbidden");
 
+    // Untrusted caller forging approverId to impersonate another user is denied.
+    const forgedApprover = await service.authorize({
+      tenantContext: approverCtx,
+      action: "workflow.approve",
+      resourceTenantId: "tenant_a",
+      requestedBy: "u_manager",
+      riskLevel: "high_impact",
+      ...({ approverId: "u_other_person" } as Record<string, unknown>),
+    } as PolicyEvaluationContext);
+    expect(forgedApprover.allowed).toBe(false);
+    expect(forgedApprover.reason).toBe("forged_approver_identity_forbidden");
+
+    // Caller attempting to enable allowSelfApproval directly on input or attributes is denied.
+    const callerSelfBypass = await service.authorize({
+      tenantContext: approverCtx,
+      action: "workflow.approve",
+      resourceTenantId: "tenant_a",
+      requestedBy: "u_manager",
+      riskLevel: "high_impact",
+      ...({ allowSelfApproval: true } as Record<string, unknown>),
+    } as PolicyEvaluationContext);
+    expect(callerSelfBypass.allowed).toBe(false);
+    expect(callerSelfBypass.reason).toBe("caller_self_approval_bypass_forbidden");
+
+    const attrSelfBypass = await service.authorize({
+      tenantContext: approverCtx,
+      action: "workflow.approve",
+      resourceTenantId: "tenant_a",
+      requestedBy: "u_manager",
+      riskLevel: "high_impact",
+      attributes: { allowSelfApproval: true },
+    });
+    expect(attrSelfBypass.allowed).toBe(false);
+    expect(attrSelfBypass.reason).toBe("caller_self_approval_bypass_forbidden");
+
+    // Distinct authenticated approver succeeds with human-approval obligation.
     const distinctApprover = await service.authorize({
       tenantContext: approverCtx,
       action: "workflow.approve",
       resourceTenantId: "tenant_a",
       requestedBy: "u_employee",
-      approverId: "u_manager",
       riskLevel: "high_impact",
     });
     expect(distinctApprover.allowed).toBe(true);
     expect(distinctApprover.requiresApproval).toBe(true);
     expect(distinctApprover.obligations).toContain("require_human_approval");
+  });
+
+  it("supports separately configured, explicitly authorized exceptional self-approval policy only", async () => {
+    const service = makeService({
+      exceptionalSelfApprovalPolicies: [
+        {
+          id: "exc_breakglass_manager",
+          action: "workflow.approve",
+          authorizedActorIds: ["u_manager"],
+          reason: "Owner-approved breakglass exception",
+        },
+      ],
+    });
+
+    const authorizedException = await service.authorize({
+      tenantContext: approverCtx,
+      action: "workflow.approve",
+      resourceTenantId: "tenant_a",
+      requestedBy: "u_manager",
+      riskLevel: "high_impact",
+    });
+    expect(authorizedException.allowed).toBe(true);
+    expect(authorizedException.policyIds).toContain("exc_breakglass_manager");
+    expect(authorizedException.obligations).toContain("exceptional_self_approval_audited");
+
+    // Wrong action is still denied even for the listed actor.
+    const wrongAction = await service.authorize({
+      tenantContext: approverCtx,
+      action: "documents.export",
+      resourceTenantId: "tenant_a",
+      requestedBy: "u_manager",
+    });
+    expect(wrongAction.allowed).toBe(false);
+    expect(wrongAction.reason).toBe("self_approval_forbidden");
   });
 
   it("enforces MFA assurance on privileged roles and explicit deny policy overrides", async () => {
