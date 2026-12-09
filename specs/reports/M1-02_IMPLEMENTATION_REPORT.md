@@ -58,6 +58,8 @@ Replaced the starter demo's untrusted request-body identity/tenant resolution (`
 ## 4. Tenant-Context Resolution, Installation Binding & Membership Checks
 
 - `channelInstallationBinding` (`ChannelInstallationBindingPort`) is **mandatory** on `IdentityPipelinePorts`; `IdentityAuthenticationPipeline.authenticate(...)` never falls back to a caller-supplied installation reference and fails closed (`installation_mapping_missing`) if the trusted binding port or channel mapping is absent.
+- Authoritative `channel` identity is derived strictly from server-side channel adapter context (`SERVER_CHANNEL_ID = "web"` in `apps/api/src/main.ts`), never from `body.channel`.
+- `IdentityPipelinePorts` and `NiopApiOptions` depend on the `DetailedTenantContextResolverPort` interface (extending `TenantContextResolverPort`), keeping `TrustedTenantContextResolver` as the in-memory implementation and allowing independent resolvers to be injected.
 - `InMemoryChannelInstallationBinding` resolves the primary installation strictly from server-side session (`sessionInstallationBindings`) or channel (`defaultInstallationByChannel`) bindings. When a caller passes `x-niop-installation` differing from that primary binding, it denies by default (`untrusted_installation_selection`) unless `authorizedSelectionsByActor` explicitly authorizes that principal for that installation.
 - `InMemoryExternalIdentityResolver` validates required fields and rejects duplicate `(provider, providerSubject, tenantInstallationId)` mappings (`duplicate_external_identity`) instead of silently overwriting existing records.
 - `TrustedTenantContextResolver` (`packages/authorization/src/identity.ts`) then validates that the installation mapping exists, is active, is unambiguous, and that the authenticated principal holds a unique, active `TenantMembership` in that target tenant.
@@ -76,7 +78,7 @@ Replaced the starter demo's untrusted request-body identity/tenant resolution (`
 
 ### Added / Untracked Files (3)
 - `packages/authorization/src/identity.ts` — identity, dev simulator, external-identity, mandatory channel/session installation binding, session, MFA, and tenant-context resolution primitives.
-- `packages/authorization/src/identity.test.ts` — 9 unit/contract test cases for M1-02 flows and failure cases.
+- `packages/authorization/src/identity.test.ts` — 10 unit/contract test cases for M1-02 flows and failure cases.
 - `specs/reports/M1-02_IMPLEMENTATION_REPORT.md` — this implementation report.
 
 ---
@@ -87,9 +89,9 @@ All workspace suites ran after all code and traceability edits (`2026-12-09`):
 
 | Suite / File | Tests Passed | Failed | Skipped | Key Covered Scenarios |
 |---|---:|---:|---:|---|
-| `packages/authorization/src/identity.test.ts` | **9** | 0 | 0 | Valid OIDC-shape resolution; missing/invalid/unknown/inactive principal denial; unknown/revoked/actor-mismatched external identity denial; missing/suspended/ambiguous installation & missing/inactive/ambiguous membership denial; dev simulator production guard & non-fallback; ephemeral session lifecycle & MFA status provider; unauthorized installation switching blocked vs explicit authorized selection allowed; missing `channelInstallationBinding` fails closed even with supplied installation ref; duplicate external identity mappings rejected without silent overwrite. |
+| `packages/authorization/src/identity.test.ts` | **10** | 0 | 0 | Valid OIDC-shape resolution; missing/invalid/unknown/inactive principal denial; unknown/revoked/actor-mismatched external identity denial; missing/suspended/ambiguous installation & missing/inactive/ambiguous membership denial; dev simulator production guard & non-fallback; ephemeral session lifecycle & MFA status provider; unauthorized installation switching blocked vs explicit authorized selection allowed; missing `channelInstallationBinding` fails closed even with supplied installation ref; duplicate external identity mappings rejected without silent overwrite; independent `DetailedTenantContextResolverPort` injection. |
 | `packages/authorization/src/index.test.ts` | **5** | 0 | 0 | Deny-by-default authorization primitives. |
-| `apps/api/src/main.test.ts` | **10** | 0 | 0 | 3 foundation tests + 7 API security tests: valid dev simulator flow; missing/invalid credential fail-closed with execution spy = 0; forged `demoTenantId`/`demoActorId`/`tenantId`/`actorId`/`roles`/`permissions` rejected (`400`) with execution spy = 0; multi-tenant user unauthorized `x-niop-installation` header switch rejected (`403 untrusted_installation_selection`) with execution spy = 0 vs explicit authorized selection allowed; suspended membership & revoked external identity denied (`403`) with execution spy = 0; production startup fails when simulator active or any of `identityProvider`, `externalIdentityResolver`, `tenantContextResolver`, `channelInstallationBinding` is missing; dev fixtures completely unavailable in production mode. |
+| `apps/api/src/main.test.ts` | **12** | 0 | 0 | 3 foundation tests + 9 API security tests: valid dev simulator flow; missing/invalid credential fail-closed with execution spy = 0; forged `demoTenantId`/`demoActorId`/`tenantId`/`actorId`/`roles`/`permissions` rejected (`400`) with execution spy = 0; multi-tenant user unauthorized `x-niop-installation` header switch rejected (`403 untrusted_installation_selection`) with execution spy = 0 vs explicit authorized selection allowed; suspended membership & revoked external identity denied (`403`) with execution spy = 0; production startup fails when simulator active or any of `identityProvider`, `externalIdentityResolver`, `tenantContextResolver`, `channelInstallationBinding` is missing; dev fixtures completely unavailable in production mode; request-body `channel` cannot switch channel/installation/tenant; independent `DetailedTenantContextResolverPort` injection in `NiopApiOptions`. |
 | `packages/core-contracts/src/index.test.ts` | **4** | 0 | 0 | Core contracts & envelope helpers. |
 | `packages/storage-ports/src/index.test.ts` | **3** | 0 | 0 | Storage ports & namespace isolation. |
 | `packages/integration-sdk/src/index.test.ts` | **3** | 0 | 0 | Integration contracts & secret ref protection. |
@@ -98,7 +100,7 @@ All workspace suites ran after all code and traceability edits (`2026-12-09`):
 | `packages/workflow-sdk/src/index.test.ts` | **3** | 0 | 0 | Tenant-scoped workflow state. |
 | `packages/platform-orchestrator/src/index.test.ts` | **7** | 0 | 0 | Orchestrator gate ordering & zero-execution spies. |
 | `tests/architecture.test.ts` | **3** | 0 | 0 | Dependency direction, zero product imports, zero DB/queue/framework deps. |
-| **Total** | **53** | **0** | **0** | **11 test files, 53 tests passed.** |
+| **Total** | **56** | **0** | **0** | **11 test files, 56 tests passed.** |
 
 ### Environment Limitation Note on API Tests
 - During test execution inside the Windows sandbox, opening/connecting to a local loopback TCP socket (`127.0.0.1:<ephemeral-port>`) failed with `EACCES`. Therefore `apps/api/src/main.test.ts` invokes the exported `app.handleRequest(req, res)` HTTP request handler directly using Node `Readable` streams and a response capture stub, exercising the full HTTP parsing, header extraction, identity pipeline, authorization, and `workflowState` code paths deterministically.
@@ -112,7 +114,7 @@ All workspace suites ran after all code and traceability edits (`2026-12-09`):
 |---|---:|---|
 | `pnpm build` | `0` | Built all 9 TypeScript workspace projects (`packages/*` + `apps/api`). |
 | `pnpm typecheck` | `0` | Passed strict `tsc --noEmit -p tsconfig.json` across all 9 TypeScript workspace projects. |
-| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | 11 test files, **53 passed**, 0 failed, 0 skipped. |
+| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | 11 test files, **56 passed**, 0 failed, 0 skipped. |
 | `git diff --check` | `0` | Zero whitespace errors or conflict markers (standard Windows LF/CRLF warnings only). |
 
 ---

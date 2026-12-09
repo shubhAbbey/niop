@@ -3,7 +3,7 @@
 Product-agnostic identity authentication, trusted external-identity/tenant-context resolution, and deny-by-default authorization contracts and reference primitives.
 
 ## Main Exports
-- **Identity & Tenant Context (M1-02):** `IdentityAuthenticationPipeline`, `ProviderNeutralIdentityProvider`, `DevelopmentSimulatorIdentityProvider`, `assertDevelopmentSimulatorAllowed`, `InMemoryExternalIdentityResolver`, `InMemoryChannelInstallationBinding`, `TrustedTenantContextResolver`, `InMemorySessionManager`, `InMemoryMfaStatusProvider`.
+- **Identity & Tenant Context (M1-02):** `IdentityAuthenticationPipeline`, `ProviderNeutralIdentityProvider`, `DevelopmentSimulatorIdentityProvider`, `assertDevelopmentSimulatorAllowed`, `InMemoryExternalIdentityResolver`, `InMemoryChannelInstallationBinding`, `DetailedTenantContextResolverPort`, `TrustedTenantContextResolver`, `InMemorySessionManager`, `InMemoryMfaStatusProvider`.
 - **Authorization & Policy Contracts:** `AuthorizationPort`, `DenyByDefaultAuthorization`, `AuthorizationServicePort`, `PolicyEvaluatorPort`.
 
 ## Security Assumptions

@@ -13,6 +13,7 @@ import {
   mapIdentityReasonToApiErrorCode,
   TrustedTenantContextResolver,
   type ChannelInstallationBindingPort,
+  type DetailedTenantContextResolverPort,
 } from "@niop/authorization";
 import { InMemoryModuleRegistry } from "@niop/module-sdk";
 import { InMemoryAgentRegistry } from "@niop/agent-sdk";
@@ -31,14 +32,16 @@ import {
 
 const DEFAULT_PORT = Number(process.env.API_PORT ?? 8080);
 const DEFAULT_WEB_INSTALLATION_REF = "web-demo-installation";
+const SERVER_CHANNEL_ID = "web";
 const DEMO_FORBIDDEN_FIELDS = ["demoTenantId", "demoActorId"] as const;
 
 export interface NiopApiOptions {
   readonly nodeEnv?: string;
   readonly authMode?: string;
+  readonly channelId?: string;
   readonly identityProvider?: IdentityProviderPort;
   readonly externalIdentityResolver?: ExternalIdentityResolverPort;
-  readonly tenantContextResolver?: TrustedTenantContextResolver;
+  readonly tenantContextResolver?: DetailedTenantContextResolverPort;
   readonly channelInstallationBinding?: ChannelInstallationBindingPort;
   readonly mfaStatusProvider?: MfaStatusProviderPort;
   readonly entitledTenants?: ReadonlySet<string>;
@@ -184,6 +187,7 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
     }
   }
 
+  const serverChannel = options.channelId?.trim() || SERVER_CHANNEL_ID;
   const externalIdentityResolver =
     options.externalIdentityResolver ?? createDefaultDevExternalIdentities();
   const tenantContextResolver =
@@ -311,9 +315,9 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
       );
     }
 
-    const channel = typeof bodyRecord.channel === "string" && bodyRecord.channel.trim()
-      ? bodyRecord.channel.trim()
-      : "web";
+    // Authoritative channel identity comes strictly from the server-side channel adapter context,
+    // never from untrusted request body fields.
+    const channel = serverChannel;
 
     // 2-7. Verify credential, resolve principal, validate trusted channel/installation binding,
     // verify external identity & active membership, and construct trusted TenantContext.

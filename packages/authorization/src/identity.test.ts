@@ -10,6 +10,7 @@ import {
   ProviderNeutralIdentityProvider,
   TrustedTenantContextResolver,
   type CredentialVerifierPort,
+  type DetailedTenantContextResolverPort,
   type IdentityPipelinePorts,
 } from "./identity.js";
 
@@ -472,5 +473,65 @@ describe("M1-02 Identity, External Identity, Session, MFA, and Tenant Context", 
     const preserved = await resolver.resolve("oidc-neutral", "oidc-sub-alice", "inst_acme");
     expect(preserved?.id).toBe("ext_original");
     expect(preserved?.actorId).toBe("u_alice");
+  });
+
+  it("supports injecting an independent DetailedTenantContextResolverPort implementation", async () => {
+    const customResolver: DetailedTenantContextResolverPort = {
+      async resolve(principal, installationRef, correlationId) {
+        const outcome = await this.resolveDetailed(principal, installationRef, correlationId, "web");
+        return outcome.ok ? outcome.context : undefined;
+      },
+      async resolveDetailed(principal, installationRef, correlationId, channel) {
+        if (installationRef !== "inst_custom") {
+          return { ok: false, reasonCode: "installation_mapping_missing" };
+        }
+        return {
+          ok: true,
+          context: {
+            tenantId: "tenant_custom_injected",
+            actorId: principal.actorId,
+            roles: ["custom_member"],
+            channel,
+            correlationId,
+          },
+        };
+      },
+    };
+
+    const pipeline = new IdentityAuthenticationPipeline({
+      identityProvider: makeNeutralProvider(),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext_custom",
+          provider: "oidc-neutral",
+          providerSubject: "oidc-sub-alice",
+          actorId: "u_alice",
+          tenantInstallationId: "inst_custom",
+          verifiedAt: "2026-12-09T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: customResolver,
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst_custom" },
+      }),
+    });
+
+    const res = await pipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "valid-oidc-token" },
+      channel: "web",
+      correlationId: "corr-custom",
+    });
+
+    expect(res.authenticated).toBe(true);
+    if (res.authenticated) {
+      expect(res.tenantContext).toEqual({
+        tenantId: "tenant_custom_injected",
+        actorId: "u_alice",
+        roles: ["custom_member"],
+        channel: "web",
+        correlationId: "corr-custom",
+      });
+    }
   });
 });

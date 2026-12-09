@@ -254,6 +254,15 @@ export type TenantResolutionOutcome =
   | { readonly ok: true; readonly context: TenantContext }
   | { readonly ok: false; readonly reasonCode: IdentityResolutionReasonCode };
 
+export interface DetailedTenantContextResolverPort extends TenantContextResolverPort {
+  resolveDetailed(
+    principal: Principal,
+    installationRef: string,
+    correlationId: Identifier,
+    channel: string
+  ): Promise<TenantResolutionOutcome>;
+}
+
 export interface TenantContextResolverConfig {
   readonly installations: readonly InstallationTenantMapping[];
   readonly memberships: readonly TenantMembership[];
@@ -265,7 +274,7 @@ export interface TenantContextResolverConfig {
  * installation mapping, and active tenant membership. Fails closed on missing,
  * inactive, or ambiguous mappings.
  */
-export class TrustedTenantContextResolver implements TenantContextResolverPort {
+export class TrustedTenantContextResolver implements DetailedTenantContextResolverPort {
   private readonly installations: readonly InstallationTenantMapping[];
   private readonly memberships: readonly TenantMembership[];
   private readonly serverAssignedRoles: readonly string[];
@@ -485,7 +494,7 @@ export class InMemoryChannelInstallationBinding implements ChannelInstallationBi
 export interface IdentityPipelinePorts {
   readonly identityProvider: IdentityProviderPort;
   readonly externalIdentityResolver: ExternalIdentityResolverPort;
-  readonly tenantContextResolver: TrustedTenantContextResolver;
+  readonly tenantContextResolver: DetailedTenantContextResolverPort;
   readonly channelInstallationBinding: ChannelInstallationBindingPort;
   readonly mfaStatusProvider?: MfaStatusProviderPort;
 }

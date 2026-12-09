@@ -7,6 +7,7 @@ import {
   InMemoryExternalIdentityResolver,
   ProviderNeutralIdentityProvider,
   TrustedTenantContextResolver,
+  type DetailedTenantContextResolverPort,
 } from "@niop/authorization";
 import { InMemoryModuleRegistry } from "@niop/module-sdk";
 import { InMemoryAgentRegistry } from "@niop/agent-sdk";
@@ -568,5 +569,160 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
     const [ctx] = onExecution.mock.calls[0] as unknown as [{ tenantId: string; actorId: string }];
     expect(ctx.tenantId).toBe("org_acme");
     expect(ctx.actorId).toBe("u_prod_1");
+  });
+
+  it("ignores request body channel so changing body.channel cannot switch installation or tenant", async () => {
+    const multiTenantPrincipal: Principal = {
+      actorId: "u_multi",
+      subject: "sub_multi",
+      provider: "oidc-neutral",
+      status: "active",
+      mfaStatus: "verified",
+    };
+
+    const externalResolver = new InMemoryExternalIdentityResolver([
+      {
+        id: "ext_web",
+        provider: "oidc-neutral",
+        providerSubject: "sub_multi",
+        actorId: "u_multi",
+        tenantInstallationId: "inst_web_org_a",
+        verifiedAt: "2026-12-09T00:00:00Z",
+        status: "active",
+      },
+      {
+        id: "ext_slack",
+        provider: "oidc-neutral",
+        providerSubject: "sub_multi",
+        actorId: "u_multi",
+        tenantInstallationId: "inst_slack_org_b",
+        verifiedAt: "2026-12-09T00:00:00Z",
+        status: "active",
+      },
+    ]);
+
+    const tenantResolver = new TrustedTenantContextResolver({
+      installations: [
+        { installationRef: "inst_web_org_a", tenantId: "org_a", status: "active" },
+        { installationRef: "inst_slack_org_b", tenantId: "org_b", status: "active" },
+      ],
+      memberships: [
+        { tenantId: "org_a", userId: "u_multi", status: "active", joinedAt: "2026-12-01T00:00:00Z" },
+        { tenantId: "org_b", userId: "u_multi", status: "active", joinedAt: "2026-12-01T00:00:00Z" },
+      ],
+      serverAssignedRoles: ["employee"],
+    });
+
+    // Server channel adapter is web -> inst_web_org_a, while slack maps to a different tenant installation.
+    const channelBinding = new InMemoryChannelInstallationBinding({
+      defaultInstallationByChannel: {
+        web: "inst_web_org_a",
+        slack: "inst_slack_org_b",
+      },
+    });
+
+    const { app, onExecution } = createTestApi({
+      nodeEnv: "production",
+      authMode: "oidc",
+      identityProvider: makeNeutralOidcProvider(multiTenantPrincipal),
+      externalIdentityResolver: externalResolver,
+      tenantContextResolver: tenantResolver,
+      channelInstallationBinding: channelBinding,
+      entitledTenants: new Set(["org_a", "org_b"]),
+      grants: new Map([
+        ["org_a:u_multi", new Set(["knowledge.read"])],
+        ["org_b:u_multi", new Set(["knowledge.read"])],
+      ]),
+    });
+
+    const spoofedChannelRes = await invokeApi(app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer oidc-valid-jwt",
+      },
+      body: {
+        channel: "slack",
+        text: "Find the travel policy",
+      },
+    });
+
+    expect(spoofedChannelRes.status).toBe(200);
+    expect(onExecution).toHaveBeenCalledTimes(1);
+    const [ctx] = onExecution.mock.calls[0] as unknown as [
+      { tenantId: string; actorId: string; channel: string }
+    ];
+    expect(ctx.channel).toBe("web");
+    expect(ctx.tenantId).toBe("org_a");
+    expect(ctx.actorId).toBe("u_multi");
+  });
+
+  it("accepts an independent DetailedTenantContextResolverPort implementation in NiopApiOptions", async () => {
+    const principal: Principal = {
+      actorId: "u_custom",
+      subject: "sub_custom",
+      provider: "oidc-neutral",
+      status: "active",
+      mfaStatus: "verified",
+    };
+
+    const customTenantResolver: DetailedTenantContextResolverPort = {
+      async resolve(p, installationRef, correlationId) {
+        const outcome = await this.resolveDetailed(p, installationRef, correlationId, "web");
+        return outcome.ok ? outcome.context : undefined;
+      },
+      async resolveDetailed(p, _installationRef, correlationId, channel) {
+        return {
+          ok: true,
+          context: {
+            tenantId: "org_injected",
+            actorId: p.actorId,
+            roles: ["employee"],
+            channel,
+            correlationId,
+          },
+        };
+      },
+    };
+
+    const { app, onExecution } = createTestApi({
+      nodeEnv: "production",
+      authMode: "oidc",
+      identityProvider: makeNeutralOidcProvider(principal),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext_c",
+          provider: "oidc-neutral",
+          providerSubject: "sub_custom",
+          actorId: "u_custom",
+          tenantInstallationId: "inst_custom",
+          verifiedAt: "2026-12-09T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: customTenantResolver,
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst_custom" },
+      }),
+      entitledTenants: new Set(["org_injected"]),
+      grants: new Map([["org_injected:u_custom", new Set(["knowledge.read"])]]),
+    });
+
+    const res = await invokeApi(app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer oidc-valid-jwt",
+      },
+      body: { text: "Find the travel policy" },
+    });
+
+    expect(res.status).toBe(200);
+    expect(onExecution).toHaveBeenCalledTimes(1);
+    const [ctx] = onExecution.mock.calls[0] as unknown as [{ tenantId: string; actorId: string }];
+    expect(ctx.tenantId).toBe("org_injected");
+    expect(ctx.actorId).toBe("u_custom");
   });
 });
