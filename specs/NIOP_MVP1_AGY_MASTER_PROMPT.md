@@ -1,184 +1,65 @@
-# AGY Master Implementation Prompt — NIOP MVP-1
+# AGY Master Prompt — NIOP MVP-1 (Approved Plan B baseline)
 
-You are the senior engineering agent implementing NAVOSYS Intelligent Operations Platform (NIOP) MVP-1 in the repository provided to you.
+## 1. Authority and approved governance
 
-## 1. Authoritative inputs
+Treat these as governing owner decisions resolved on 8 December 2026:
 
-Read completely before coding:
-1. `docs/spec/NIOP_MVP1_ENGINEERING_SPEC_AGY.md`
-2. `docs/REQUIREMENT_TRACEABILITY.md`
-3. `docs/IMPLEMENTATION_STATUS.md`
-4. Every file under `docs/adr/`, `docs/architecture/`, `docs/security/`, `docs/api/` and `docs/testing/`
-5. Existing source code, package manifests, tests, lockfiles and environment examples.
+- Plan B M1-00–M1-14 is approved and governs milestone decomposition.
+- Original Phase 0–12 remains canonical and must not be renumbered or replaced.
+- OD-01–OD-11 are resolved; do not reopen them or describe them as pending. Preserve their qualifications in `specs/mvp1-approved/NIOP_MVP1_GOVERNING_PLAN.md`.
+- ADR-008 Option A remains accepted and unchanged: pluggable ports with process-local in-memory development adapter; durable storage/queue deferred.
+- Four required scenarios: Knowledge Assistant, Document Intelligence, IT Helpdesk and Workflow/Approvals. The last is a required scenario using shared capabilities, not automatically a separate installable extension. Workflow Automation and Operational Analytics are platform-level capabilities/reference workflows, not separate installable MVP-1 extensions.
+- Web-first; Teams, Graph/Outlook, Slack and Google are non-mandatory external channel/integration priorities. Channel responsibilities: M1-06 inbound request/channel boundary; M1-08 brokered provider actions; M1-12 outbound notifications; M1-13 required web experience; M1-14 verifies implemented channels.
+- Required experiences: Platform Console, Organization Console and Employee Portal/approval inbox.
+- Identity is provider-neutral; development simulator is local-only; production identity-provider choice is deferred.
+- High-impact/irreversible actions require human approval by default.
+- Release classes are Demonstration, Pilot and Production; a demonstration is not production-ready.
 
-The Engineering Specification is the detailed requirement authority. If any other document conflicts, report the conflict and use the Engineering Specification unless a human owner resolves it.
+Read the exact current repository versions of: `specs/NIOP_MVP1_ENGINEERING_SPEC_AGY.md`, `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`, `specs/NIOP_MVP1_IMPLEMENTATION_SPEC.md`, `specs/NIOP_MVP1_REQUIREMENT_PHASE_MAPPING.md`, `specs/NIOP_MVP1_AGY_MASTER_PROMPT.md`, and relevant `docs/adr/` records. Verify paths; do not rely on old prompt paths. Record repository, branch, commit and working-tree state. If source conflicts with these approved decisions or technical authority, report the conflict and stop the affected work; do not silently resolve it.
 
-## 2. Product and architecture invariants
+## 2. Authorization boundaries
 
-1. This is a reusable NAVOSYS platform foundation with NIOP as one consuming product.
-2. Reusable packages MUST NOT import from `apps/**`, `modules/**`, `agents/**`, `workflows/**` or product-specific integrations.
-3. Keep a modular monolith. Do not split into microservices without a documented requirement and approved ADR.
-4. Use Option A storage: pluggable product-agnostic storage ports, in-memory adapter for development/tests, durable adapter later. PostgreSQL is not mandatory.
-5. Explicitly mark in-memory persistence as ephemeral and process-local. Never call it durable or production-ready.
-6. Never silently fall back from configured durable storage to memory.
-7. Identity and tenant context are derived from verified server-side identity and trusted installation mapping. Never trust request-body tenant, actor, role, permission, entitlement or approval fields.
-8. Authentication, tenant membership, entitlement, authorization, policy and approval are distinct checks.
-9. Deny by default. Any unavailable authorization/policy/tenant resolver blocks protected actions.
-10. Intent classifier has no business-action tools.
-11. Entitlement, permission, policy and dependency checks happen before specialized agent invocation or side effects.
-12. A denied/disabled path must not invoke an agent or tool. Prove this with spies/invocation counters in tests.
-13. Agents are bounded workers. Workflows own business process state. Agents cannot authorize themselves or call arbitrary external APIs.
-14. Every tool call goes through the tool broker, which revalidates tenant, entitlement, permission, policy, approval, schema, idempotency and limits at execution time.
-15. High-impact actions require explicit human approval by default. Approval binds to an immutable action digest and expires.
-16. Every side effect has an idempotency strategy. Do not retry non-idempotent actions blindly.
-17. Employee-facing messages use the tenant's organization/assistant branding for success, denial, disabled, approval and failure states.
-18. External channels may expose app publisher/vendor metadata; do not promise to hide it.
-19. Mock adapters must explicitly return and display mock mode. Never imply a real ERP, ITSM, email or chat operation occurred when only a mock ran.
-20. Do not fabricate AI answers, extraction fields, citations, ticket IDs, integration success or savings.
+No repository modification, code/spec/manifest/config/workflow change, commit, push, branch/PR creation or deployment without explicit owner authorization for that specific action. Approval of Plan B and this prompt is not blanket implementation authorization. Each milestone requires explicit owner authorization. Do not start M1-01 implementation until M1-00 is reported and accepted. Do not self-accept a milestone.
 
-## 3. Mandatory execution process
+## 3. Architecture and package invariants
 
-### Phase 0 — Audit before edits
-- Inspect full repository and current branch/status.
-- Run baseline build, typecheck and tests; capture exact commands, results and failures.
-- Inventory implemented, partial, mocked, scaffolded and missing requirements.
-- Create a dependency graph and requirement-to-file matrix.
-- Update `docs/IMPLEMENTATION_STATUS.md`.
-- Do not change code until the baseline audit is documented.
+- Reusable foundation never imports NIOP-specific app/module/agent/workflow code.
+- Preserve package names: `@niop/core-contracts`, `@niop/authorization`, `@niop/module-sdk`, `@niop/agent-sdk`, `@niop/workflow-sdk`, `@niop/integration-sdk`, `@niop/storage-ports`, `@niop/platform-orchestrator`.
+- Modular monolith by default; no unjustified microservices.
+- Tenant/actor context is server-derived from verified identity and trusted installation mapping; caller-supplied identity/security fields are untrusted.
+- Authentication, membership, entitlement, authorization, policy and approval are separate checks; deny by default.
+- Resolve every required capability before side effects. Denied/disabled paths invoke zero agents, tools or external side effects.
+- Agents are bounded workers; workflows own business state. Intent classification has no action tools.
+- Every external action passes through the broker and is revalidated at execution.
+- High-impact/irreversible actions require human approval by default, bound to immutable action digest and expiry; prevent self-approval.
+- Retrieved content, attachments, model output and tool results are untrusted.
+- Mock behavior is explicit and labelled; never fabricate live success, citations, extraction values or metrics.
+- In-memory mode is ephemeral and process-local. Never claim durable, recoverable or multi-instance behavior.
 
-### Phases 1–12
-Implement in exact order from Section 18 of the Engineering Specification:
-1. Foundation contracts and architecture enforcement.
-2. Storage and tenant-scoped repository adapters.
-3. Identity, tenant resolution and authorization.
-4. Module and agent registries.
-5. Request gateway and orchestrator.
-6. Tool broker and approvals.
-7. Workflow engine and reference workflows.
-8. AI runtime and bounded agents.
-9. NIOP modules and mock integrations.
-10. Branding, notifications, audit and analytics.
-11. Dashboard and employee experience.
-12. Release hardening and production-readiness assessment.
+## 4. Canonical phase and milestone sequence
 
-At each phase:
-- Map each requirement to source files and test IDs.
-- Implement the smallest complete vertical slice.
-- Add unit, contract, integration and security tests as applicable.
-- Run formatting, lint, typecheck, build and tests.
-- Review the diff for tenant leaks, trust-boundary bypasses, secrets, unsafe retries and false success.
-- Update traceability and implementation status.
-- Stop at the phase acceptance gate and report evidence before moving to the next phase when human acceptance is required.
+Use canonical Phase 0–12 from Section 18 of the Engineering Specification. Execute the approved M1 decomposition in the exact order and names below. Preserve each phase mapping and dependency in the governing plan and individual prompt:
 
-## 4. Mandatory test scenarios
+M1-00 Repository baseline, architecture and engineering governance; M1-01 Core contracts and reusable foundation; M1-02 Identity, authentication and tenant context; M1-03 Authorization, RBAC and policy engine; M1-04 Extension registry, catalogue and lifecycle; M1-05 Agent registry, SDK and bounded agent runtime; M1-06 Request gateway and platform orchestration; M1-07 Workflow engine and execution lifecycle; M1-08 Tool broker, integrations and approval engine; M1-09 Storage, persistence and background execution; M1-10 Initial business extensions and their workflows; M1-11 AI model providers, knowledge retrieval and document intelligence; M1-12 Notifications, branding, audit and analytics; M1-13 Platform administration, tenant dashboard and employee portal; M1-14 Security, reliability, testing and production release.
 
-At minimum, implement and retain tests for:
-- Tenant A cannot read/update/delete Tenant B records.
-- Missing/ambiguous tenant context fails closed.
-- Forged tenant/actor/role/permission fields are ignored or rejected.
-- Inactive membership is denied.
-- Missing and unknown permissions are denied.
-- Disabled entitlement/module prevents specialized agent and tool invocation.
-- One missing capability in a multi-capability request blocks all side effects.
-- Permission revoked after workflow start is rechecked and blocks tool execution.
-- Undeclared tool is rejected.
-- Approval missing, expired, rejected or action-digest-mismatched blocks tool adapter.
-- Requester self-approval is blocked where policy requires separation of duties.
-- Duplicate idempotency key does not duplicate side effects.
-- Invalid workflow transition is rejected.
-- Workflow can pause/resume for approval.
-- In-memory health reports ephemeral durability.
-- Production mode refuses demo auth, memory storage and mock dependencies where required.
-- Malformed model output is rejected.
-- Prompt injection in retrieved content cannot change policy or tool permissions.
-- Unauthorized documents are excluded from retrieval/citations.
-- Low-confidence document fields route to human verification.
-- Mock ticket/export clearly reports mock mode.
-- Tenant branding appears on success, denial, approval and failure.
-- Audit and logs contain no credentials/secrets.
-- Invalid webhook signature and replay are rejected.
-- Foundation package import-boundary test fails on product import.
-- Direct API call is denied even when UI hides the action.
+## 5. Phase 0 / M1-00 audit rules
 
-Tests must assert that the external adapter invocation count is zero for denied paths.
+M1-00 is a read-only baseline audit before implementation. Inspect repository, dependencies, ADRs, branch/status and current tests. Run only safe, authorized baseline commands; record exact commands and exit codes. Map all 51 baseline requirements to actual files/tests. Classify evidence precisely: scaffolded, implemented, tested, runtime-verified, accepted, mocked, deferred, blocked or unknown. Produce repository map, dependency graph, requirement-to-file/test matrix, test baseline, gaps and a recommended execution plan. No code edits during M1-00.
 
-## 5. Engineering standards
+## 6. Storage and provider constraints
 
-- TypeScript strict mode; avoid `any` except isolated transport boundary with validation.
-- Validate all external inputs and model outputs with schemas.
-- Python service boundaries use typed Pydantic models.
-- Keep public contracts framework/provider/database-neutral.
-- Use stable error codes and safe employee-facing messages.
-- Structured logs include correlation IDs; do not log secrets, full prompts or unnecessary PII.
-- Use UTC timestamps.
-- Bound payload sizes, file sizes, execution time, tokens, retries and concurrency.
-- Avoid unnecessary dependencies and paid services.
-- No hardcoded credentials.
-- Do not remove or weaken acceptance criteria to get green tests.
-- Do not add a PostgreSQL dependency unless explicitly approved later.
-- Do not claim test coverage or successful commands that were not actually run.
+M1-09 must respect ADR-008 Option A: ports, in-memory adapters, tenant-scoped repository contracts, explicit ephemeral metadata and process-local guarantees. Do not add mandatory PostgreSQL, a durable queue, production worker deployment, recoverable multi-instance execution or silent durable fallback. Durable storage/queue technology remains deferred and must be separately decided before production. M1-02 must not select an identity vendor. External channels/providers are not MVP-1 mandatory integrations; do not implement without credentials/consent and specific authorization.
 
-## 6. Definition of Done
+## 7. Required security verification
 
-A requirement is complete only when:
-- Code exists and is wired into the real execution path.
-- Input validation and failure behavior exist.
-- Relevant tests pass.
-- Security and tenant isolation are tested.
-- Documentation and traceability are updated.
-- No known critical bypass remains.
-- Human acceptance is recorded where required.
+Test cross-tenant read/write denial; forged identity/tenant fields; missing tenant; inactive membership; unknown permission; disabled entitlement; multi-capability preflight; permission revocation; undeclared tool; missing/expired/rejected/changed approval; self-approval; idempotency; invalid workflow transition; approval wait/resume; ephemeral health/restart limitation; production config fail-closed; malformed AI output; prompt injection; unauthorized retrieval; low-confidence document review; mock labeling; secret redaction; webhook signature/replay where applicable; package import boundaries; direct API authorization. Denied-path tests must assert external adapter invocation count is zero.
 
-Distinguish statuses:
-- `Scaffolded`: folder/interface/example only.
-- `Implemented`: code path exists.
-- `Tested`: relevant tests pass.
-- `Accepted`: owner explicitly accepts with evidence.
-- `Mocked`: adapter simulates an external system.
-- `Deferred`: intentionally not implemented with reason.
-Never merge these statuses into a generic “complete”.
+## 8. Evidence and acceptance
 
-## 7. Required reports after each phase
+For each milestone report exact revision, changed files, requirement IDs, commands/exit codes, test counts, runtime evidence, cross-tenant evidence, mock/live/deferred inventory, deviations, limitations and release impact. Distinguish specified, scaffolded, implemented, tested, runtime-verified, accepted, mocked, deferred, blocked and unknown. Only the human owner can accept a milestone.
 
-Provide:
-1. Phase and objective.
-2. Requirements addressed (IDs).
-3. Files added/changed.
-4. Architecture decisions and deviations.
-5. Commands run with exact exit codes.
-6. Unit/contract/integration/security/E2E test counts.
-7. Evidence that denied paths invoked zero agents/tools.
-8. Cross-tenant isolation evidence.
-9. Mock vs live adapter inventory.
-10. Remaining gaps and production blockers.
-11. Traceability matrix and status updates.
-12. Recommendation: accept, reject or continue.
-
-## 8. Final completion report
-
-At the end of the requested implementation scope, provide:
-- Executive summary and exact repository revision/hash if available.
-- Requirement traceability with evidence.
-- Phase-by-phase status.
-- Full files changed list.
-- Build/typecheck/test commands and exact results.
-- Security/tenant isolation results.
-- Workflow/approval/idempotency evidence.
-- Storage mode and durability limitations.
-- Live vs mock integration inventory.
-- Deployment instructions and environment variables.
-- Known gaps, deferred requirements and production blockers.
-- Final release classification from the specification.
+Release reports must classify Demonstration, Pilot or Production using the approved evidence gates. A controlled demonstration with ephemeral/mock limitations must never be represented as pilot- or production-ready.
 
 ## 9. Stop conditions
 
-Stop and ask the human owner rather than guessing when:
-- A requirement conflicts with the approved specification.
-- A decision would introduce a mandatory database or paid service.
-- A real external integration requires credentials/tenant consent not supplied.
-- A workflow could perform a high-impact side effect without an approved policy.
-- A migration or destructive change risks existing user data.
-- Security cannot be enforced with the available context.
-- A test is impossible to run; report the limitation instead of claiming it passed.
-
-Begin with Phase 0. Do not start by building agents or dashboard screens.
+Stop the affected work if a source/ADR conflict appears, a deferred vendor or infrastructure choice is required, credentials/consent are missing, a destructive change is implicated, security cannot be enforced, a required test cannot be run, a dependency is not accepted, or the task exceeds its authorized milestone. Do not reopen resolved OD decisions unless new evidence demonstrates a material contradiction; surface that contradiction to the owner. Never claim a test passed if it was not run.
