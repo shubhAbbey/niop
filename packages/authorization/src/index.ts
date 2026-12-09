@@ -13,6 +13,8 @@ export type {
   PolicyEvaluatorPort,
 };
 
+export * from "./identity.js";
+
 export interface AuthorizationPort {
   can(context: TenantContext, permission: string, resourceTenantId: string): Promise<AuthorizationDecision>;
 }
