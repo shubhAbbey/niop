@@ -1108,4 +1108,170 @@ describe("M1-04 Extension registry, SemVer, entitlement, lifecycle & readiness",
     nowMs = Date.parse("2026-12-15T00:00:00Z");
     expect(await entitlements.isEntitled("tenant_a", "ext-alpha", "alpha.read", "1.2.0")).toBe(false);
   });
+
+  it("enforces global entitlement ID uniqueness across concurrent cross-tenant and multi-module requests without partial audit state", async () => {
+    const delayedAuth = makePolicyAuth({ delayMs: 25, enforceSod: true });
+    const catalog = new ExtensionCatalogRegistry({
+      authorizationService: delayedAuth,
+      validationPorts: makeHealthyPorts(),
+    });
+    await catalog.registerVersion(
+      platformAdmin,
+      makeValidManifest({ id: "ext-alpha", version: "1.2.0", capabilities: ["alpha.read"] })
+    );
+    await catalog.transitionLifecycle(platformAdmin, "ext-alpha", "1.2.0", "pending_review", "submit alpha");
+    await catalog.transitionLifecycle(platformReviewer, "ext-alpha", "1.2.0", "approved", "approve alpha");
+
+    await catalog.registerVersion(
+      platformAdmin,
+      makeValidManifest({
+        id: "ext-beta",
+        version: "1.0.0",
+        capabilities: ["beta.read"],
+        requiredPermissions: ["beta.read"],
+      })
+    );
+    await catalog.transitionLifecycle(platformAdmin, "ext-beta", "1.0.0", "pending_review", "submit beta");
+    await catalog.transitionLifecycle(platformReviewer, "ext-beta", "1.0.0", "approved", "approve beta");
+
+    // 1. Concurrent cross-tenant, different-module requests using the exact same explicit ID.
+    const crossTenantMgr = new TenantEntitlementManager({
+      catalog,
+      authorizationService: delayedAuth,
+    });
+    const crossResults = await Promise.allSettled([
+      crossTenantMgr.requestEntitlement(tenantARequester, {
+        id: "ent_shared_global_1",
+        targetTenantId: "tenant_a",
+        moduleId: "ext-alpha",
+        moduleVersionConstraint: "^1.0.0",
+        grantedCapabilities: ["alpha.read"],
+        reason: "tenant A concurrent request",
+      }),
+      crossTenantMgr.requestEntitlement(tenantBAdmin, {
+        id: "ent_shared_global_1",
+        targetTenantId: "tenant_b",
+        moduleId: "ext-beta",
+        moduleVersionConstraint: "^1.0.0",
+        grantedCapabilities: ["beta.read"],
+        reason: "tenant B concurrent duplicate ID",
+      }),
+    ]);
+
+    expect(crossResults[0]!.status).toBe("fulfilled");
+    expect(crossResults[1]!.status).toBe("rejected");
+    if (crossResults[1]!.status === "rejected") {
+      expect(String(crossResults[1]!.reason)).toContain("duplicate_entitlement_id");
+    }
+
+    // Successful tenant retrieves its untouched record; losing tenant cannot retrieve or access it.
+    const tenantARecord = await crossTenantMgr.getEntitlementForActor(tenantAReviewer, "tenant_a", "ext-alpha");
+    expect(tenantARecord?.id).toBe("ent_shared_global_1");
+    expect(tenantARecord?.tenantId).toBe("tenant_a");
+    expect(tenantARecord?.moduleId).toBe("ext-alpha");
+    expect(await crossTenantMgr.getEntitlement("tenant_b", "ext-beta")).toBeUndefined();
+    expect(await crossTenantMgr.getEntitlementForActor(tenantBAdmin, "tenant_b", "ext-beta")).toBeUndefined();
+    await expect(
+      crossTenantMgr.getEntitlementForActor(tenantBAdmin, "tenant_a", "ext-alpha")
+    ).rejects.toThrow("tenant_scope_mismatch");
+
+    // Only the successful request emitted an audit event.
+    expect(crossTenantMgr.getAuditEvents()).toHaveLength(1);
+    expect(crossTenantMgr.getAuditEvents()[0]!.tenantId).toBe("tenant_a");
+    expect(crossTenantMgr.getAuditEvents()[0]!.resourceId).toBe("ent_shared_global_1");
+
+    // Losing tenant can still create its own entitlement with a distinct ID while both pair mappings stay consistent.
+    const tenantBRecord = await crossTenantMgr.requestEntitlement(tenantBAdmin, {
+      id: "ent_tenant_b_unique",
+      targetTenantId: "tenant_b",
+      moduleId: "ext-beta",
+      moduleVersionConstraint: "^1.0.0",
+      grantedCapabilities: ["beta.read"],
+      reason: "tenant B valid unique ID",
+    });
+    expect(tenantBRecord.id).toBe("ent_tenant_b_unique");
+    expect((await crossTenantMgr.getEntitlement("tenant_a", "ext-alpha"))?.id).toBe("ent_shared_global_1");
+    expect((await crossTenantMgr.getEntitlement("tenant_b", "ext-beta"))?.id).toBe("ent_tenant_b_unique");
+
+    // 2. Concurrent duplicate explicit ID across DIFFERENT modules within the SAME tenant.
+    const sameTenantMgr = new TenantEntitlementManager({
+      catalog,
+      authorizationService: delayedAuth,
+    });
+    const sameTenantResults = await Promise.allSettled([
+      sameTenantMgr.requestEntitlement(tenantARequester, {
+        id: "ent_same_tenant_dup",
+        targetTenantId: "tenant_a",
+        moduleId: "ext-alpha",
+        grantedCapabilities: ["alpha.read"],
+        reason: "tenant A alpha",
+      }),
+      sameTenantMgr.requestEntitlement(tenantARequester, {
+        id: "ent_same_tenant_dup",
+        targetTenantId: "tenant_a",
+        moduleId: "ext-beta",
+        grantedCapabilities: ["beta.read"],
+        reason: "tenant A beta duplicate",
+      }),
+    ]);
+
+    expect(sameTenantResults[0]!.status).toBe("fulfilled");
+    expect(sameTenantResults[1]!.status).toBe("rejected");
+    if (sameTenantResults[1]!.status === "rejected") {
+      expect(String(sameTenantResults[1]!.reason)).toContain("duplicate_entitlement_id");
+    }
+    expect((await sameTenantMgr.getEntitlement("tenant_a", "ext-alpha"))?.id).toBe("ent_same_tenant_dup");
+    expect(await sameTenantMgr.getEntitlement("tenant_a", "ext-beta")).toBeUndefined();
+    expect(sameTenantMgr.getAuditEvents()).toHaveLength(1);
+
+    // Generated ID retains existing behavior for another module on the same tenant.
+    const generatedBeta = await sameTenantMgr.requestEntitlement(tenantARequester, {
+      targetTenantId: "tenant_a",
+      moduleId: "ext-beta",
+      grantedCapabilities: ["beta.read"],
+      reason: "generated ID after duplicate failure",
+    });
+    expect(generatedBeta.id.startsWith("ent_")).toBe(true);
+    expect((await sameTenantMgr.getEntitlement("tenant_a", "ext-alpha"))?.id).toBe("ent_same_tenant_dup");
+    expect((await sameTenantMgr.getEntitlement("tenant_a", "ext-beta"))?.id).toBe(generatedBeta.id);
+
+    // 3. Failed audit recording neither leaves a partial entitlement nor reserves the explicit ID.
+    let shouldFailAudit = true;
+    const recordedEvents: AuditEvent[] = [];
+    const rollbackMgr = new TenantEntitlementManager({
+      catalog,
+      authorizationService: delayedAuth,
+      auditSink: {
+        async record(event) {
+          if (shouldFailAudit) {
+            throw new Error("audit_write_error");
+          }
+          recordedEvents.push(event);
+        },
+      },
+    });
+    await expect(
+      rollbackMgr.requestEntitlement(tenantARequester, {
+        id: "ent_retryable_after_audit_fail",
+        targetTenantId: "tenant_a",
+        moduleId: "ext-alpha",
+        grantedCapabilities: ["alpha.read"],
+        reason: "audit failure test",
+      })
+    ).rejects.toThrow("audit_record_failed");
+    expect(await rollbackMgr.getEntitlement("tenant_a", "ext-alpha")).toBeUndefined();
+    expect(recordedEvents).toHaveLength(0);
+
+    shouldFailAudit = false;
+    const recovered = await rollbackMgr.requestEntitlement(tenantBAdmin, {
+      id: "ent_retryable_after_audit_fail",
+      targetTenantId: "tenant_b",
+      moduleId: "ext-beta",
+      grantedCapabilities: ["beta.read"],
+      reason: "reuse ID after failed audit",
+    });
+    expect(recovered.id).toBe("ent_retryable_after_audit_fail");
+    expect((await rollbackMgr.getEntitlement("tenant_b", "ext-beta"))?.id).toBe("ent_retryable_after_audit_fail");
+    expect(recordedEvents).toHaveLength(1);
+  });
 });

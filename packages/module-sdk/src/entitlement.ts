@@ -153,6 +153,7 @@ function assertActorNotModule(context: TenantContext, moduleId: string): void {
 export class TenantEntitlementManager implements EntitlementServicePort {
   private readonly recordsById = new Map<Identifier, ManagedTenantEntitlement>();
   private readonly latestIdByTenantModule = new Map<string, Identifier>();
+  private readonly idLocks = new Map<Identifier, Promise<void>>();
   private readonly pairLocks = new Map<string, Promise<void>>();
   private readonly catalog: ExtensionCatalogRegistry;
   private readonly authorizationService: AuthorizationServicePort;
@@ -192,8 +193,12 @@ export class TenantEntitlementManager implements EntitlementServicePort {
     this.installedVersionProvider = provider;
   }
 
-  private async withPairLock<T>(pairKey: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.pairLocks.get(pairKey) ?? Promise.resolve();
+  private async acquireLock<T>(
+    lockMap: Map<string, Promise<void>>,
+    key: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const previous = lockMap.get(key) ?? Promise.resolve();
     let releaseLock!: () => void;
     const current = new Promise<void>((resolve) => {
       releaseLock = resolve;
@@ -202,16 +207,24 @@ export class TenantEntitlementManager implements EntitlementServicePort {
       () => current,
       () => current
     );
-    this.pairLocks.set(pairKey, chained);
+    lockMap.set(key, chained);
     await previous;
     try {
       return await fn();
     } finally {
       releaseLock();
-      if (this.pairLocks.get(pairKey) === chained) {
-        this.pairLocks.delete(pairKey);
+      if (lockMap.get(key) === chained) {
+        lockMap.delete(key);
       }
     }
+  }
+
+  private withIdLock<T>(entitlementId: Identifier, fn: () => Promise<T>): Promise<T> {
+    return this.acquireLock(this.idLocks, entitlementId, fn);
+  }
+
+  private withPairLock<T>(pairKey: string, fn: () => Promise<T>): Promise<T> {
+    return this.acquireLock(this.pairLocks, pairKey, fn);
   }
 
   private async authorizeEntitlementAction(
@@ -313,28 +326,31 @@ export class TenantEntitlementManager implements EntitlementServicePort {
     }
 
     const pairKey = entitlementKey(input.targetTenantId, input.moduleId);
-    return this.withPairLock(pairKey, async () => {
-      const nowMs = this.nowProvider();
-      if (input.validFrom !== undefined && !Number.isFinite(Date.parse(input.validFrom))) {
-        throw new Error("invalid_entitlement_validity");
-      }
-      if (input.validUntil !== undefined) {
-        const untilMs = Date.parse(input.validUntil);
-        if (!Number.isFinite(untilMs)) {
+    const entitlementId = input.id?.trim() || `ent_${crypto.randomUUID()}`;
+    // Strict lock ordering: global idLock (outer) -> pairLock (inner) prevents deadlocks
+    // while keeping duplicate-ID validation, audit emission, and storage atomic across pairs.
+    return this.withIdLock(entitlementId, () =>
+      this.withPairLock(pairKey, async () => {
+        const nowMs = this.nowProvider();
+        if (input.validFrom !== undefined && !Number.isFinite(Date.parse(input.validFrom))) {
           throw new Error("invalid_entitlement_validity");
         }
-        if (input.validFrom !== undefined && untilMs <= Date.parse(input.validFrom)) {
-          throw new Error("invalid_entitlement_validity");
+        if (input.validUntil !== undefined) {
+          const untilMs = Date.parse(input.validUntil);
+          if (!Number.isFinite(untilMs)) {
+            throw new Error("invalid_entitlement_validity");
+          }
+          if (input.validFrom !== undefined && untilMs <= Date.parse(input.validFrom)) {
+            throw new Error("invalid_entitlement_validity");
+          }
+          if (untilMs <= nowMs) {
+            throw new Error("entitlement_already_expired");
+          }
         }
-        if (untilMs <= nowMs) {
-          throw new Error("entitlement_already_expired");
-        }
-      }
 
-      const entitlementId = input.id?.trim() || `ent_${crypto.randomUUID()}`;
-      if (this.recordsById.has(entitlementId)) {
-        throw new Error("duplicate_entitlement_id");
-      }
+        if (this.recordsById.has(entitlementId)) {
+          throw new Error("duplicate_entitlement_id");
+        }
 
       if (context.tenantId !== input.targetTenantId) {
         throw new Error("tenant_scope_mismatch");
@@ -397,11 +413,12 @@ export class TenantEntitlementManager implements EntitlementServicePort {
         ],
       });
 
-      await this.emitAudit(context, "module.entitlement.request", record, null, "requested", nowIso);
-      this.recordsById.set(record.id, record);
-      this.latestIdByTenantModule.set(pairKey, record.id);
-      return deepFreeze(structuredClone(record));
-    });
+        await this.emitAudit(context, "module.entitlement.request", record, null, "requested", nowIso);
+        this.recordsById.set(record.id, record);
+        this.latestIdByTenantModule.set(pairKey, record.id);
+        return deepFreeze(structuredClone(record));
+      })
+    );
   }
 
   async transitionEntitlement(

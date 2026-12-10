@@ -3,8 +3,8 @@
 **Date:** 2026-12-10
 **Project:** NAVOSYS Intelligent Operations Platform (NIOP)
 **Repository:** `shubhAbbey/niop` (`C:\Users\Shubham\OneDrive\Desktop\NIOP\niop-mvp1`)
-**Starting Branch & HEAD SHA:** `test_dev` at `afb8c44546553eceead21e837b3e519407b6454e`
-**Final Branch & HEAD SHA:** `test_dev` at `afb8c44546553eceead21e837b3e519407b6454e` (uncommitted working tree, no commit/push/merge performed)
+**Starting Branch & HEAD SHA (Initial M1-04 Pass):** `test_dev` at `afb8c44546553eceead21e837b3e519407b6454e`
+**Current Corrective Pass Baseline & Final HEAD SHA:** `test_dev` at `a9cbd1e8d295ab2efe31b49a138e99582f0627cd` (uncommitted working tree, no commit/push/merge performed)
 **Milestone:** M1-04 — Extension registry, catalogue and lifecycle (Canonical Phase 4)
 **Dependencies:** M1-00 accepted; M1-01 accepted; M1-02 accepted; M1-03 accepted
 **Status:** **Implemented and Tested — Pending Explicit Owner Acceptance (Not Self-Accepted)**
@@ -49,7 +49,19 @@
 
 ---
 
-## 3. Earlier Review Findings — Investigation & Disposition
+## 3. Global Entitlement ID Uniqueness Correction ([packages/module-sdk/src/entitlement.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/entitlement.ts))
+
+- **Finding:** `requestEntitlement()` previously serialized only by `(tenantId, moduleId)` (`pairLocks`), allowing concurrent requests for different `(tenantId, moduleId)` pairs supplying the same explicit `RequestEntitlementInput.id` to pass duplicate-ID checks and overwrite `recordsById`.
+- **Correction:**
+  - Added global per-ID process-local lock map `idLocks` using shared `acquireLock()` (`withIdLock` + `withPairLock`).
+  - Acquired locks in strict deadlock-free hierarchy: `withIdLock(entitlementId)` (outer) -> `withPairLock(pairKey)` (inner). Since `transitionEntitlement()` acquires only `withPairLock(pairKey)`, lock ordering forms an acyclic partial order (`idLock < pairLock`).
+  - Duplicate-ID validation (`this.recordsById.has(entitlementId)`), authorization, catalog validation, active-pair validation, `emitAudit()`, and atomic insertion (`recordsById.set` + `latestIdByTenantModule.set`) all execute inside this combined critical section.
+  - Preserved audit-before-mutation rollback: if `emitAudit()` fails, neither `recordsById` nor `latestIdByTenantModule` is mutated, and both locks release cleanly in `finally` without reserving the ID; omitted `id` still generates `ent_<uuid>` uniformly.
+  - Added regression test `enforces global entitlement ID uniqueness across concurrent cross-tenant and multi-module requests without partial audit state` covering concurrent cross-tenant duplicate IDs, same-tenant multi-module duplicate IDs, tenant isolation, consistent `latestIdByTenantModule` mappings, single winning audit event, and ID reuse after audit failure rollback.
+
+---
+
+## 4. Earlier Review Findings — Investigation & Disposition
 
 - **A. SemVer numeric precision (`packages/module-sdk/src/semver.ts`) — FIXED:** Replaced JS `Number` parsing and comparison with arbitrary-precision `BigInt` across `parseSemver()`, `compareSemver()`, and `expandTokenToComparators()` (`^`/`~` upper bounds), eliminating precision loss above `Number.MAX_SAFE_INTEGER`.
 - **B. Entitlement separation of duties (`packages/module-sdk/src/entitlement.ts`) — FIXED:** Extended explicit defense-in-depth requester-vs-actor checks across `under_review`, `approved`, and `rejected` (`self_review_forbidden` / `self_approval_forbidden`), in addition to passing `requestedBy` to `AuthorizationServicePort.authorize`.
@@ -59,31 +71,25 @@
 
 ---
 
-## 4. Complete Changed & Added Files (Uncommitted on `test_dev`)
+## 5. Changed & Added Files
 
-- **Modified:**
-  - `packages/module-sdk/src/index.ts` — exports M1-04 implementation alongside preserved M1-01 `InMemoryModuleRegistry`
-  - `packages/module-sdk/README.md` — documents mandatory vs. optional registries, fail-closed `isEntitled()` vs. `hasActiveCapabilityGrant()`, structural-only `validate()`, defensive snapshots, whole-branch prerelease evaluation, canonical digest, concurrency locks, and ADR-008 Option A limits
-  - `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md` — updated `ENT-001`, `ENT-002`, `MOD-001`, `MOD-002` (`M1-04 Status = T`, not self-accepted), marked `AUTH-003`/`AUTH-004` `A` per accepted M1-03, and restored the AGY update rule requiring file paths and test identifiers in `Evidence`
-- **Added (M1-04):**
-  - `packages/module-sdk/src/semver.ts`
-  - `packages/module-sdk/src/manifest-validator.ts`
-  - `packages/module-sdk/src/catalog.ts`
-  - `packages/module-sdk/src/entitlement.ts`
-  - `packages/module-sdk/src/lifecycle.ts`
-  - `packages/module-sdk/src/extension-lifecycle.test.ts` (8 test blocks covering Blockers 1–3, Findings A–E, Final Corrective Findings 1–3, and Final Entitlement Consistency / TOCTOU single-snapshot verification)
-  - `apps/api/src/extension-manifests.test.ts` (2 integration tests covering `modules/*/module.json`, real M1-03 RBAC, M1-04 lifecycle, and `PlatformOrchestrator` zero-execution gating)
-  - `specs/reports/M1-04_IMPLEMENTATION_REPORT.md`
+- **Modified in Current Pass (Uncommitted on `test_dev` vs. `a9cbd1e8d295ab2efe31b49a138e99582f0627cd`):**
+  - `packages/module-sdk/src/entitlement.ts` — added global `idLocks` + shared `acquireLock()`, strict `withIdLock` -> `withPairLock` hierarchy around `requestEntitlement()` duplicate check, audit, and insertion
+  - `packages/module-sdk/src/extension-lifecycle.test.ts` — added test block `enforces global entitlement ID uniqueness across concurrent cross-tenant and multi-module requests without partial audit state` (9 total test blocks)
+  - `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md` — updated `ENT-001` & `ENT-002` evidence
+  - `specs/reports/M1-04_IMPLEMENTATION_REPORT.md` — updated with global entitlement ID uniqueness fix and verified test counts
+- **Complete M1-04 File Set (committed at `a9cbd1e8d295ab2efe31b49a138e99582f0627cd` + uncommitted edits above):**
+  - `packages/module-sdk/src/index.ts`, `packages/module-sdk/README.md`, `packages/module-sdk/src/semver.ts`, `packages/module-sdk/src/manifest-validator.ts`, `packages/module-sdk/src/catalog.ts`, `packages/module-sdk/src/entitlement.ts`, `packages/module-sdk/src/lifecycle.ts`, `packages/module-sdk/src/extension-lifecycle.test.ts`, `apps/api/src/extension-manifests.test.ts`, `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`, `specs/reports/M1-04_IMPLEMENTATION_REPORT.md`
 
 ---
 
-## 5. Exact Verification Results
+## 6. Exact Verification Results
 
 | Command | Exit Code | Outcome |
 |---|---:|---|
 | `pnpm build` | `0` | Built all 9 TypeScript workspace projects (`packages/*` + `apps/api`). |
 | `pnpm typecheck` | `0` | Passed strict `tsc --noEmit -p tsconfig.json` across all 9 TypeScript projects. |
-| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | **15 test files, 83 tests passed, 0 failed, 0 skipped:**<br/>- `packages/core-contracts`: 4 passed<br/>- `packages/storage-ports`: 3 passed<br/>- `packages/integration-sdk`: 3 passed<br/>- `packages/agent-sdk`: 3 passed<br/>- `packages/platform-orchestrator`: 7 passed<br/>- `packages/authorization`: 30 passed (`identity.test.ts` 10, `index.test.ts` 5, `policy.test.ts` 4, `rbac.test.ts` 11)<br/>- `packages/module-sdk`: 11 passed (`index.test.ts` 3, `extension-lifecycle.test.ts` 8)<br/>- `packages/workflow-sdk`: 3 passed<br/>- `apps/api`: 16 passed (`main.test.ts` 14, `extension-manifests.test.ts` 2)<br/>- `tests/architecture.test.ts`: 3 passed |
+| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | **15 test files, 84 tests passed, 0 failed, 0 skipped:**<br/>- `packages/core-contracts`: 4 passed<br/>- `packages/storage-ports`: 3 passed<br/>- `packages/integration-sdk`: 3 passed<br/>- `packages/agent-sdk`: 3 passed<br/>- `packages/platform-orchestrator`: 7 passed<br/>- `packages/authorization`: 30 passed (`identity.test.ts` 10, `index.test.ts` 5, `policy.test.ts` 4, `rbac.test.ts` 11)<br/>- `packages/module-sdk`: 12 passed (`index.test.ts` 3, `extension-lifecycle.test.ts` 9)<br/>- `packages/workflow-sdk`: 3 passed<br/>- `apps/api`: 16 passed (`main.test.ts` 14, `extension-manifests.test.ts` 2)<br/>- `tests/architecture.test.ts`: 3 passed |
 | `pnpm test:architecture` | `0` | **1 test file, 3 tests passed** (confirms zero product/DB/framework imports across foundation packages). |
 | `git diff --check` | `0` | Zero whitespace errors or conflict markers. |
 
@@ -91,7 +97,7 @@
 
 ---
 
-## 6. Governance, Limitations & Acceptance Gate
+## 7. Governance, Limitations & Acceptance Gate
 
 - **No M1-01/M1-02/M1-03 regression:** All 3 foundation/auth/RBAC test suites (`core-contracts` 4, `authorization` 30, `apps/api/src/main.test.ts` 14) passed cleanly without modifying M1-01/M1-02/M1-03 behavior.
 - **ADR-008 Option A preserved:** No PostgreSQL, Redis, durable queues, external services, or new microservices were introduced; all registry/entitlement/installation/audit state and locks remain process-local and ephemeral.
