@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  FORBIDDEN_REQUEST_SECURITY_FIELDS,
   findForbiddenSecurityFields,
   type AuditEvent,
   type AuditSinkPort,
@@ -10,6 +11,7 @@ import {
   type UsageMeterPort,
 } from "@niop/core-contracts";
 import type { AgentCatalogRegistry } from "./catalog.js";
+import { isValidCanonicalReferenceId } from "./manifest-validator.js";
 import {
   containsRawSecretPattern,
   type JsonSchemaRegistryPort,
@@ -57,7 +59,7 @@ export interface AgentInvocationRequest {
   readonly tenantContext: TenantContext;
   readonly agentId: string;
   readonly input: unknown;
-  readonly allowedToolIds: readonly string[];
+  readonly allowedToolIds?: readonly string[];
   readonly agentVersion?: string;
   readonly moduleId?: string;
   readonly abortSignal?: AbortSignal;
@@ -224,24 +226,144 @@ type PayloadSnapshotResult =
 
 type SafePropertyReadResult =
   | { readonly ok: true; readonly present: boolean; readonly value: unknown }
-  | { readonly ok: false; readonly kind: "accessor_property" | "uninspectable_payload" };
+  | {
+      readonly ok: false;
+      readonly kind: "accessor_property" | "unsupported_object" | "uninspectable_payload";
+    };
 
-function readSafeOwnOrProtoDataProperty(target: object, key: string): SafePropertyReadResult {
+/**
+ * Inspects an untrusted container object (`request` or `response` envelope)
+ * strictly at its own prototype and key boundaries without falling back to
+ * prototype-inherited properties or symbol keys.
+ */
+function validateEnvelopeContainer(
+  target: unknown
+): "ok" | "invalid_type" | "unsupported_object" | "uninspectable_payload" {
+  if (typeof target !== "object" || target === null) {
+    return "invalid_type";
+  }
   try {
-    let cursor: object | null = target;
-    while (cursor !== null) {
-      const desc = Object.getOwnPropertyDescriptor(cursor, key);
-      if (desc !== undefined) {
-        if ("get" in desc || "set" in desc || !("value" in desc)) {
-          return { ok: false, kind: "accessor_property" };
-        }
-        return { ok: true, present: true, value: desc.value };
-      }
-      cursor = Object.getPrototypeOf(cursor);
+    if (Array.isArray(target)) {
+      return "invalid_type";
     }
-    return { ok: true, present: false, value: undefined };
+    const proto = Object.getPrototypeOf(target);
+    if (proto !== Object.prototype && proto !== null) {
+      return "unsupported_object";
+    }
+    for (const ownKey of Reflect.ownKeys(target)) {
+      if (typeof ownKey === "symbol") {
+        return "unsupported_object";
+      }
+    }
+    return "ok";
+  } catch {
+    return "uninspectable_payload";
+  }
+}
+
+/**
+ * Reads an own enumerable data property via `Object.getOwnPropertyDescriptor`
+ * without walking prototype chains or invoking caller-defined getters/setters.
+ */
+function readSafeOwnDataProperty(target: object, key: string): SafePropertyReadResult {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(target, key);
+    if (desc === undefined) {
+      return { ok: true, present: false, value: undefined };
+    }
+    if ("get" in desc || "set" in desc || !("value" in desc)) {
+      return { ok: false, kind: "accessor_property" };
+    }
+    if (!desc.enumerable) {
+      return { ok: false, kind: "unsupported_object" };
+    }
+    return { ok: true, present: true, value: desc.value };
   } catch {
     return { ok: false, kind: "uninspectable_payload" };
+  }
+}
+
+function mapEnvelopeReadFailure(
+  kind: "accessor_property" | "unsupported_object" | "uninspectable_payload",
+  target: "input" | "output"
+): string {
+  switch (kind) {
+    case "accessor_property":
+      return target === "input"
+        ? "input_accessor_property_forbidden"
+        : "output_accessor_property_forbidden";
+    case "unsupported_object":
+      return target === "input" ? "unsupported_input_object" : "unsupported_output_object";
+    case "uninspectable_payload":
+      return target === "input" ? "uninspectable_input" : "uninspectable_model_output";
+  }
+}
+
+const NATIVE_ABORT_SIGNAL_ABORTED_GETTER = Object.getOwnPropertyDescriptor(
+  AbortSignal.prototype,
+  "aborted"
+)?.get;
+const NATIVE_ABORT_SIGNAL_ADD_EVENT_LISTENER = AbortSignal.prototype.addEventListener;
+const NATIVE_ABORT_SIGNAL_REMOVE_EVENT_LISTENER = AbortSignal.prototype.removeEventListener;
+
+const ABORT_SIGNAL_FORBIDDEN_OWN_PROPS = [
+  "aborted",
+  "reason",
+  "onabort",
+  "addEventListener",
+  "removeEventListener",
+  "dispatchEvent",
+  "throwIfAborted",
+] as const;
+
+type AbortSignalValidationResult =
+  | { readonly ok: true; readonly signal: AbortSignal; readonly aborted: boolean }
+  | { readonly ok: false; readonly reasonCode: "invalid_abort_signal" };
+
+/**
+ * Validates that a caller-supplied `abortSignal` is a genuine same-realm
+ * native `AbortSignal` instance using internal brand verification (`aborted`
+ * intrinsic getter) without invoking any caller-defined getter or coercion hook.
+ * Cross-realm `AbortSignal` instances are conservatively rejected (`invalid_abort_signal`).
+ */
+function validateSupportedAbortSignal(candidate: unknown): AbortSignalValidationResult {
+  if (
+    typeof candidate !== "object" ||
+    candidate === null ||
+    typeof NATIVE_ABORT_SIGNAL_ABORTED_GETTER !== "function"
+  ) {
+    return { ok: false, reasonCode: "invalid_abort_signal" };
+  }
+
+  try {
+    if (Object.getPrototypeOf(candidate) !== AbortSignal.prototype) {
+      return { ok: false, reasonCode: "invalid_abort_signal" };
+    }
+
+    for (const ownKey of Reflect.ownKeys(candidate)) {
+      if (typeof ownKey === "string") {
+        return { ok: false, reasonCode: "invalid_abort_signal" };
+      }
+    }
+
+    for (const propName of ABORT_SIGNAL_FORBIDDEN_OWN_PROPS) {
+      if (Object.getOwnPropertyDescriptor(candidate, propName) !== undefined) {
+        return { ok: false, reasonCode: "invalid_abort_signal" };
+      }
+    }
+
+    const abortedValue = NATIVE_ABORT_SIGNAL_ABORTED_GETTER.call(candidate);
+    if (typeof abortedValue !== "boolean") {
+      return { ok: false, reasonCode: "invalid_abort_signal" };
+    }
+
+    return {
+      ok: true,
+      signal: candidate as AbortSignal,
+      aborted: abortedValue,
+    };
+  } catch {
+    return { ok: false, reasonCode: "invalid_abort_signal" };
   }
 }
 
@@ -713,14 +835,37 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
   }
 
   async invoke(request: AgentInvocationRequest): Promise<AgentInvocationResult> {
-    if (typeof request !== "object" || request === null || Array.isArray(request)) {
+    const requestContainerStatus = validateEnvelopeContainer(request);
+    if (requestContainerStatus === "invalid_type") {
       return { status: "refused", reasonCode: "invalid_invocation_request" };
     }
+    if (requestContainerStatus !== "ok") {
+      return {
+        status: "refused",
+        reasonCode:
+          requestContainerStatus === "unsupported_object"
+            ? "unsupported_input_object"
+            : "uninspectable_input",
+      };
+    }
 
-    const verifiedSnapshot = this.trustedContextVerifier.verify(request.tenantContext);
+    const tenantContextProp = readSafeOwnDataProperty(request, "tenantContext");
+    if (!tenantContextProp.ok) {
+      return {
+        status: "refused",
+        reasonCode: mapEnvelopeReadFailure(tenantContextProp.kind, "input"),
+      };
+    }
+
+    const agentIdProp = readSafeOwnDataProperty(request, "agentId");
+    const verifiedSnapshot = this.trustedContextVerifier.verify(tenantContextProp.value);
     if (!verifiedSnapshot) {
+      const safeUnverifiedAuditAgentId =
+        agentIdProp.ok && typeof agentIdProp.value === "string" && agentIdProp.value.trim()
+          ? agentIdProp.value
+          : "unknown";
       await this.recordRuntimeAudit({
-        agentId: typeof request.agentId === "string" ? request.agentId : "unknown",
+        agentId: safeUnverifiedAuditAgentId,
         outcome: "denied",
         reasonCode: "untrusted_tenant_context",
       });
@@ -735,75 +880,67 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       correlationId: verifiedSnapshot.correlationId,
     });
 
+    if (!agentIdProp.ok) {
+      const reasonCode = mapEnvelopeReadFailure(agentIdProp.kind, "input");
+      await this.recordRuntimeAudit({
+        tenantContext: trustedContext,
+        agentId: "unknown",
+        outcome: "denied",
+        reasonCode,
+      });
+      return { status: "refused", reasonCode };
+    }
+
+    const safeAuditAgentId =
+      typeof agentIdProp.value === "string" && agentIdProp.value.trim()
+        ? agentIdProp.value
+        : "unknown";
+
     let forbiddenRootFields: string[] = [];
     try {
+      const ownStringKeys = new Set(
+        Reflect.ownKeys(request).filter((key): key is string => typeof key === "string")
+      );
       forbiddenRootFields = [
-        ...findForbiddenSecurityFields(request),
-        ...EXTRA_FORBIDDEN_REQUEST_KEYS.filter(
-          (key) => key in (request as unknown as Record<string, unknown>)
-        ),
+        ...FORBIDDEN_REQUEST_SECURITY_FIELDS.filter((key) => ownStringKeys.has(key)),
+        ...EXTRA_FORBIDDEN_REQUEST_KEYS.filter((key) => ownStringKeys.has(key)),
       ];
     } catch {
       await this.recordRuntimeAudit({
         tenantContext: trustedContext,
-        agentId: "unknown",
+        agentId: safeAuditAgentId,
         outcome: "denied",
         reasonCode: "uninspectable_input",
       });
       return { status: "refused", reasonCode: "uninspectable_input" };
     }
     if (forbiddenRootFields.length > 0) {
-      const safeAgentIdProp = readSafeOwnOrProtoDataProperty(request, "agentId");
       await this.recordRuntimeAudit({
         tenantContext: trustedContext,
-        agentId:
-          safeAgentIdProp.ok && typeof safeAgentIdProp.value === "string"
-            ? safeAgentIdProp.value
-            : "unknown",
+        agentId: safeAuditAgentId,
         outcome: "denied",
         reasonCode: "caller_security_override_forbidden",
       });
       return { status: "refused", reasonCode: "caller_security_override_forbidden" };
     }
 
-    const agentIdProp = readSafeOwnOrProtoDataProperty(request, "agentId");
-    if (!agentIdProp.ok) {
-      return {
-        status: "refused",
-        reasonCode:
-          agentIdProp.kind === "accessor_property"
-            ? "input_accessor_property_forbidden"
-            : "uninspectable_input",
-      };
-    }
-    const reqAgentId = agentIdProp.value;
-    if (typeof reqAgentId !== "string" || !reqAgentId.trim()) {
+    if (!agentIdProp.present || typeof agentIdProp.value !== "string" || !agentIdProp.value.trim()) {
       return { status: "refused", reasonCode: "invalid_agent_id" };
     }
+    const reqAgentId: string = agentIdProp.value;
 
-    const agentVersionProp = readSafeOwnOrProtoDataProperty(request, "agentVersion");
-    const moduleIdProp = readSafeOwnOrProtoDataProperty(request, "moduleId");
-    const maxTokensOverrideProp = readSafeOwnOrProtoDataProperty(request, "maxTokensOverride");
-    const abortSignalProp = readSafeOwnOrProtoDataProperty(request, "abortSignal");
-    if (
-      !agentVersionProp.ok ||
-      !moduleIdProp.ok ||
-      !maxTokensOverrideProp.ok ||
-      !abortSignalProp.ok
-    ) {
-      const badKind = !agentVersionProp.ok
-        ? agentVersionProp.kind
-        : !moduleIdProp.ok
-          ? moduleIdProp.kind
-          : !maxTokensOverrideProp.ok
-            ? maxTokensOverrideProp.kind
-            : !abortSignalProp.ok
-              ? abortSignalProp.kind
-              : "uninspectable_payload";
-      const reasonCode =
-        badKind === "accessor_property"
-          ? "input_accessor_property_forbidden"
-          : "uninspectable_input";
+    const agentVersionProp = readSafeOwnDataProperty(request, "agentVersion");
+    const moduleIdProp = readSafeOwnDataProperty(request, "moduleId");
+    const maxTokensOverrideProp = readSafeOwnDataProperty(request, "maxTokensOverride");
+    const abortSignalProp = readSafeOwnDataProperty(request, "abortSignal");
+    const badEnvelopeProp = [
+      agentVersionProp,
+      moduleIdProp,
+      maxTokensOverrideProp,
+      abortSignalProp,
+    ].find((prop) => !prop.ok);
+    if (badEnvelopeProp && !badEnvelopeProp.ok) {
+      const reasonCode = mapEnvelopeReadFailure(badEnvelopeProp.kind, "input");
       await this.recordRuntimeAudit({
         tenantContext: trustedContext,
         agentId: reqAgentId,
@@ -813,36 +950,78 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       return { status: "refused", reasonCode };
     }
 
-    const reqAgentVersion =
-      agentVersionProp.value === undefined ? undefined : String(agentVersionProp.value);
-    if (agentVersionProp.value !== undefined && typeof agentVersionProp.value !== "string") {
+    if (
+      agentVersionProp.ok &&
+      agentVersionProp.present &&
+      agentVersionProp.value !== undefined &&
+      typeof agentVersionProp.value !== "string"
+    ) {
       return { status: "refused", reasonCode: "invalid_invocation_request" };
     }
-    if (moduleIdProp.value !== undefined && typeof moduleIdProp.value !== "string") {
-      return { status: "refused", reasonCode: "organization_entitlement_missing" };
-    }
-    const reqModuleId = moduleIdProp.value as string | undefined;
-    const reqMaxTokensOverride = maxTokensOverrideProp.value;
-    const reqAbortSignal = abortSignalProp.value as AbortSignal | undefined;
+    const reqAgentVersion: string | undefined =
+      agentVersionProp.ok && typeof agentVersionProp.value === "string"
+        ? agentVersionProp.value
+        : undefined;
 
-    if (reqAbortSignal?.aborted) {
-      await this.recordRuntimeAudit({
-        tenantContext: trustedContext,
-        agentId: reqAgentId,
-        outcome: "failed",
-        reasonCode: "execution_cancelled",
-      });
-      return { status: "failed", reasonCode: "execution_cancelled" };
+    if (
+      moduleIdProp.ok &&
+      moduleIdProp.present &&
+      moduleIdProp.value !== undefined &&
+      typeof moduleIdProp.value !== "string"
+    ) {
+      return { status: "refused", reasonCode: "invalid_invocation_request" };
+    }
+    const reqModuleId: string | undefined =
+      moduleIdProp.ok && typeof moduleIdProp.value === "string" ? moduleIdProp.value : undefined;
+
+    if (
+      maxTokensOverrideProp.ok &&
+      maxTokensOverrideProp.present &&
+      maxTokensOverrideProp.value !== undefined &&
+      (typeof maxTokensOverrideProp.value !== "number" ||
+        !Number.isSafeInteger(maxTokensOverrideProp.value) ||
+        maxTokensOverrideProp.value <= 0)
+    ) {
+      return { status: "refused", reasonCode: "invalid_token_budget" };
+    }
+    const reqMaxTokensOverride: number | undefined =
+      maxTokensOverrideProp.ok && typeof maxTokensOverrideProp.value === "number"
+        ? maxTokensOverrideProp.value
+        : undefined;
+
+    let reqAbortSignal: AbortSignal | undefined;
+    if (
+      abortSignalProp.ok &&
+      abortSignalProp.present &&
+      abortSignalProp.value !== undefined
+    ) {
+      const signalValidation = validateSupportedAbortSignal(abortSignalProp.value);
+      if (!signalValidation.ok) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: reqAgentId,
+          outcome: "denied",
+          reasonCode: signalValidation.reasonCode,
+        });
+        return { status: "refused", reasonCode: signalValidation.reasonCode };
+      }
+      if (signalValidation.aborted) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: reqAgentId,
+          outcome: "failed",
+          reasonCode: "execution_cancelled",
+        });
+        return { status: "failed", reasonCode: "execution_cancelled" };
+      }
+      reqAbortSignal = signalValidation.signal;
     }
 
     // Read & snapshot caller-controlled payloads ONCE before any asynchronous
     // readiness, authorization, entitlement, or schema operation (eliminates TOCTOU).
-    const inputProp = readSafeOwnOrProtoDataProperty(request, "input");
+    const inputProp = readSafeOwnDataProperty(request, "input");
     if (!inputProp.ok) {
-      const reasonCode =
-        inputProp.kind === "accessor_property"
-          ? "input_accessor_property_forbidden"
-          : "uninspectable_input";
+      const reasonCode = mapEnvelopeReadFailure(inputProp.kind, "input");
       await this.recordRuntimeAudit({
         tenantContext: trustedContext,
         agentId: reqAgentId,
@@ -868,12 +1047,9 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       return { status: "refused", reasonCode };
     }
 
-    const untrustedCtxProp = readSafeOwnOrProtoDataProperty(request, "untrustedContext");
+    const untrustedCtxProp = readSafeOwnDataProperty(request, "untrustedContext");
     if (!untrustedCtxProp.ok) {
-      const reasonCode =
-        untrustedCtxProp.kind === "accessor_property"
-          ? "input_accessor_property_forbidden"
-          : "uninspectable_input";
+      const reasonCode = mapEnvelopeReadFailure(untrustedCtxProp.kind, "input");
       await this.recordRuntimeAudit({
         tenantContext: trustedContext,
         agentId: reqAgentId,
@@ -902,12 +1078,9 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       untrustedContextSnapshot = ctxSnapRes;
     }
 
-    const allowedToolsProp = readSafeOwnOrProtoDataProperty(request, "allowedToolIds");
+    const allowedToolsProp = readSafeOwnDataProperty(request, "allowedToolIds");
     if (!allowedToolsProp.ok) {
-      const reasonCode =
-        allowedToolsProp.kind === "accessor_property"
-          ? "input_accessor_property_forbidden"
-          : "uninspectable_input";
+      const reasonCode = mapEnvelopeReadFailure(allowedToolsProp.kind, "input");
       await this.recordRuntimeAudit({
         tenantContext: trustedContext,
         agentId: reqAgentId,
@@ -916,12 +1089,67 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       });
       return { status: "refused", reasonCode };
     }
-    let snapshotAllowedToolIds: readonly unknown[] | undefined;
-    if (Array.isArray(allowedToolsProp.value)) {
-      const toolsSnap = snapshotAndInspectUntrustedPayload(allowedToolsProp.value);
-      if (toolsSnap.ok && Array.isArray(toolsSnap.snapshot)) {
-        snapshotAllowedToolIds = toolsSnap.snapshot as readonly unknown[];
+    let snapshotAllowedToolIds: readonly string[] | undefined;
+    if (allowedToolsProp.present) {
+      let isAllowedToolsArray = false;
+      try {
+        isAllowedToolsArray = Array.isArray(allowedToolsProp.value);
+      } catch {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: reqAgentId,
+          outcome: "denied",
+          reasonCode: "uninspectable_input",
+        });
+        return { status: "refused", reasonCode: "uninspectable_input" };
       }
+
+      if (!isAllowedToolsArray) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: reqAgentId,
+          outcome: "denied",
+          reasonCode: "invalid_tool_allowlist",
+        });
+        return { status: "refused", reasonCode: "invalid_tool_allowlist" };
+      }
+
+      const toolsSnap = snapshotAndInspectUntrustedPayload(allowedToolsProp.value);
+      const toolsFailure = classifyPayloadSnapshotFailure(toolsSnap, "input");
+      if (toolsFailure || !toolsSnap.ok) {
+        const reasonCode = toolsFailure ?? "invalid_input_snapshot";
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: reqAgentId,
+          outcome: "denied",
+          reasonCode,
+        });
+        return { status: "refused", reasonCode };
+      }
+      if (!Array.isArray(toolsSnap.snapshot)) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: reqAgentId,
+          outcome: "denied",
+          reasonCode: "invalid_tool_allowlist",
+        });
+        return { status: "refused", reasonCode: "invalid_tool_allowlist" };
+      }
+
+      const validatedToolList: string[] = [];
+      for (const item of toolsSnap.snapshot) {
+        if (!isValidCanonicalReferenceId(item)) {
+          await this.recordRuntimeAudit({
+            tenantContext: trustedContext,
+            agentId: reqAgentId,
+            outcome: "denied",
+            reasonCode: "invalid_tool_allowlist",
+          });
+          return { status: "refused", reasonCode: "invalid_tool_allowlist" };
+        }
+        validatedToolList.push(item);
+      }
+      snapshotAllowedToolIds = Object.freeze(validatedToolList);
     }
 
     const readiness = await this.catalog.evaluateReadiness(reqAgentId, reqAgentVersion);
@@ -1027,27 +1255,27 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     }
 
     // Tool allowlist authority boundary: manifest is sole authority; callers may only narrow.
-    if (!snapshotAllowedToolIds) {
-      return { status: "refused", reasonCode: "invalid_tool_allowlist" };
-    }
     const declaredTools = new Set(manifest.allowedToolIds);
     const effectiveTools = new Set<string>();
-    for (const requestedTool of snapshotAllowedToolIds) {
-      if (typeof requestedTool !== "string" || !requestedTool.trim() || requestedTool !== requestedTool.trim()) {
-        return { status: "refused", reasonCode: "invalid_tool_allowlist" };
+    if (snapshotAllowedToolIds === undefined) {
+      for (const declaredTool of declaredTools) {
+        effectiveTools.add(declaredTool);
       }
-      if (!declaredTools.has(requestedTool)) {
-        const reasonCode = `undeclared_tool_requested:${requestedTool}`;
-        await this.recordRuntimeAudit({
-          tenantContext: trustedContext,
-          agentId: manifest.id,
-          agentVersion: manifest.version,
-          outcome: "denied",
-          reasonCode,
-        });
-        return { status: "refused", reasonCode };
+    } else {
+      for (const requestedTool of snapshotAllowedToolIds) {
+        if (!declaredTools.has(requestedTool)) {
+          const reasonCode = `undeclared_tool_requested:${requestedTool}`;
+          await this.recordRuntimeAudit({
+            tenantContext: trustedContext,
+            agentId: manifest.id,
+            agentVersion: manifest.version,
+            outcome: "denied",
+            reasonCode,
+          });
+          return { status: "refused", reasonCode };
+        }
+        effectiveTools.add(requestedTool);
       }
-      effectiveTools.add(requestedTool);
     }
 
     // Resolve prompt, model profile, and adapter without mixing mock vs live or wrong providers.
@@ -1144,13 +1372,6 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     // Effective token ceiling can only tighten manifest.maxTokens & modelProfile.maxOutputTokens.
     let effectiveMaxTokens = Math.min(manifest.maxTokens!, modelProfile.maxOutputTokens);
     if (reqMaxTokensOverride !== undefined) {
-      if (
-        typeof reqMaxTokensOverride !== "number" ||
-        !Number.isSafeInteger(reqMaxTokensOverride) ||
-        reqMaxTokensOverride <= 0
-      ) {
-        return { status: "refused", reasonCode: "invalid_token_budget" };
-      }
       effectiveMaxTokens = Math.min(effectiveMaxTokens, reqMaxTokensOverride);
     }
 
@@ -1240,12 +1461,18 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         const racePromises: Promise<ModelCompletionResponse>[] = [adapterPromise, timeoutPromise];
 
         if (reqAbortSignal) {
+          if (NATIVE_ABORT_SIGNAL_ABORTED_GETTER?.call(reqAbortSignal)) {
+            controller.abort("cancelled");
+            throw new Error("execution_cancelled");
+          }
           const abortPromise = new Promise<never>((_, reject) => {
             onExternalAbort = () => {
               controller.abort("cancelled");
               reject(new Error("execution_cancelled"));
             };
-            reqAbortSignal.addEventListener("abort", onExternalAbort, { once: true });
+            NATIVE_ABORT_SIGNAL_ADD_EVENT_LISTENER.call(reqAbortSignal, "abort", onExternalAbort, {
+              once: true,
+            });
           });
           racePromises.push(abortPromise);
         }
@@ -1274,30 +1501,37 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         return { status: "failed", reasonCode };
       }
 
-      if (typeof response !== "object" || response === null || Array.isArray(response)) {
+      const responseContainerStatus = validateEnvelopeContainer(response);
+      if (responseContainerStatus !== "ok") {
+        const reasonCode =
+          responseContainerStatus === "invalid_type"
+            ? "model_response_mode_mismatch"
+            : responseContainerStatus === "unsupported_object"
+              ? "unsupported_output_object"
+              : "uninspectable_model_output";
         await this.recordRuntimeAudit({
           tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
-          reasonCode: "model_response_mode_mismatch",
+          reasonCode,
           metadata: {
             executionId,
             modelIdentityVerified: false,
           },
         });
-        return { status: "failed", reasonCode: "model_response_mode_mismatch" };
+        return { status: "failed", reasonCode };
       }
 
       // Immediately snapshot all response metadata and untrusted payload fields via
       // descriptor inspection before any further async operation (eliminates TOCTOU).
-      const providerProp = readSafeOwnOrProtoDataProperty(response, "providerId");
-      const modelVerProp = readSafeOwnOrProtoDataProperty(response, "modelVersion");
-      const modeProp = readSafeOwnOrProtoDataProperty(response, "mode");
-      const inTokensProp = readSafeOwnOrProtoDataProperty(response, "inputTokens");
-      const outTokensProp = readSafeOwnOrProtoDataProperty(response, "outputTokens");
-      const structuredOutputProp = readSafeOwnOrProtoDataProperty(response, "structuredOutput");
-      const proposedToolsProp = readSafeOwnOrProtoDataProperty(response, "proposedToolCalls");
+      const providerProp = readSafeOwnDataProperty(response, "providerId");
+      const modelVerProp = readSafeOwnDataProperty(response, "modelVersion");
+      const modeProp = readSafeOwnDataProperty(response, "mode");
+      const inTokensProp = readSafeOwnDataProperty(response, "inputTokens");
+      const outTokensProp = readSafeOwnDataProperty(response, "outputTokens");
+      const structuredOutputProp = readSafeOwnDataProperty(response, "structuredOutput");
+      const proposedToolsProp = readSafeOwnDataProperty(response, "proposedToolCalls");
 
       const badResProp = [
         providerProp,
@@ -1309,10 +1543,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         proposedToolsProp,
       ].find((p) => !p.ok);
       if (badResProp && !badResProp.ok) {
-        const reasonCode =
-          badResProp.kind === "accessor_property"
-            ? "output_accessor_property_forbidden"
-            : "uninspectable_model_output";
+        const reasonCode = mapEnvelopeReadFailure(badResProp.kind, "output");
         await this.recordRuntimeAudit({
           tenantContext: trustedContext,
           agentId: manifest.id,
@@ -1665,7 +1896,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         clearTimeout(timerId);
       }
       if (reqAbortSignal && onExternalAbort) {
-        reqAbortSignal.removeEventListener("abort", onExternalAbort);
+        NATIVE_ABORT_SIGNAL_REMOVE_EVENT_LISTENER.call(reqAbortSignal, "abort", onExternalAbort);
       }
       postProcessingDone = true;
       releaseIfSettled();

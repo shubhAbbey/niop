@@ -11,6 +11,19 @@ import { isValidSemver } from "./semver.js";
 const AGENT_ID_REGEX = /^[a-z][a-z0-9-]{1,63}$/;
 const REF_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
+/**
+ * Canonical validator for NIOP agent reference and tool identifiers
+ * (`toolId`, `capabilityId`, `permissionId`, `schemaId`, `promptId`, `modelProfileRef`).
+ */
+export function isValidCanonicalReferenceId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value === value.trim() &&
+    REF_REGEX.test(value)
+  );
+}
+
 const FORBIDDEN_SECRET_KEY_FRAGMENTS = [
   "secret",
   "password",
@@ -226,7 +239,7 @@ function validateUniqueStringList(
   }
   const seen = new Set<string>();
   for (const item of value) {
-    if (typeof item !== "string" || !item.trim() || item !== item.trim() || !REF_REGEX.test(item)) {
+    if (!isValidCanonicalReferenceId(item)) {
       errors.push(`invalid_${fieldName}_entry`);
       return;
     }

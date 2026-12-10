@@ -5,18 +5,19 @@
 **Repository:** `shubhAbbey/niop` (`C:\Users\Shubham\OneDrive\Desktop\NIOP\niop-mvp1`)
 **Target Branch:** `test_dev`
 **Initial M1-04 Baseline SHA:** `8e2b6d908096224e132f30bcc862f1e0ede5b337`
-**Reviewed M1-05 Baseline Commit (`test_dev` HEAD):** `5d51c15f03a997098342f760efda2a6c35500be4`
-**Current Corrective Working Tree:** Uncommitted final corrective changes on top of `5d51c15f03a997098342f760efda2a6c35500be4` (ending HEAD remains `5d51c15f03a997098342f760efda2a6c35500be4`; no commit, push, branch change, or merge performed)
+**Previous Reviewed Commit (`test_dev`):** `5d51c15f03a997098342f760efda2a6c35500be4`
+**Current Corrective Baseline Commit (`test_dev` HEAD):** `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`
+**Current Corrective Working Tree:** Uncommitted invocation-envelope, revoked-Proxy, and fail-closed `allowedToolIds` validation corrective changes on top of committed baseline `0e1cd971d0e2508ece4f2f06c945dcbd37886e14` (ending `HEAD` remains `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`; no commit, push, branch change, or merge performed)
 **Milestone:** M1-05 — Agent registry, SDK and bounded agent runtime (Canonical Phases 4 & 8)
 **Accepted Dependencies:** M1-00, M1-01, M1-02, M1-03, and M1-04 (explicitly owner-accepted 2026-12-10)
-**Status:** **Final Corrective Review Complete & Test-Verified — Pending Independent Review & Explicit Owner Acceptance (Not Self-Accepted)**
+**Status:** **Invocation-Boundary Correction Implemented & Verified — Pending Independent Review & Explicit Owner Acceptance (Not Self-Accepted)**
 
 ---
 
 ## 1. Repository, Git History Reconciliation & Working-Tree State
 - **Branch:** `test_dev`
-- **Git History Reconciliation:** Earlier M1-05 work and prior corrective changes (`8e2b6d908096224e132f30bcc862f1e0ede5b337` -> `b7c326fae9ec9f26412c4d93b0f11fc57531c356` -> `5d51c15f03a997098342f760efda2a6c35500be4`) are now committed on `test_dev` at reviewed baseline `5d51c15f03a997098342f760efda2a6c35500be4`. This final corrective pass started cleanly from `test_dev` HEAD `5d51c15f03a997098342f760efda2a6c35500be4`, leaves ending HEAD unchanged at `5d51c15f03a997098342f760efda2a6c35500be4`, and retains all corrective changes uncommitted in the working tree for independent review.
-- **No Unrelated Work:** Only M1-05 corrective files inside `packages/authorization/src/identity.ts` (+ `identity.test.ts`, narrow backward-compatible extension of the M1-02 `VerifiedAuthenticationSnapshot` inside `verifiedAuthenticationResults` to seal complete runtime fields without modifying accepted behavior or package export boundaries), `packages/agent-sdk`, `pnpm-lock.yaml` (linking workspace `@niop/authorization` into `@niop/agent-sdk`), `apps/api/src/agent-manifests.test.ts`, `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`, and `specs/reports/M1-05_IMPLEMENTATION_REPORT.md` were modified. Existing untracked `M1-05-final-corrections.patch`, `@niop/authorization`'s `package.json` `exports` map, and M1-04 reports/code remain untouched.
+- **Git History Reconciliation:** Earlier M1-05 implementation and corrective changes (`8e2b6d908096224e132f30bcc862f1e0ede5b337` -> `b7c326fae9ec9f26412c4d93b0f11fc57531c356` -> `5d51c15f03a997098342f760efda2a6c35500be4` -> `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`) are recorded as commits in `test_dev` git history. The M1-02 sealed runtime snapshot (`deriveVerifiedTenantContext`) and immutable payload snapshot pipeline from the prior review pass are part of committed baseline `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`. This final invocation-boundary correction started cleanly from `test_dev` `HEAD` `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`, leaves `HEAD` unchanged at `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`, and keeps all new corrective edits uncommitted in the working tree for independent review.
+- **No Unrelated Work:** Only M1-05-scoped files (`packages/agent-sdk/src/manifest-validator.ts`, `packages/agent-sdk/src/runtime.ts`, `packages/agent-sdk/src/agent-runtime.test.ts`, `packages/agent-sdk/README.md`, `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`, `specs/reports/M1-05_IMPLEMENTATION_REPORT.md`) were modified relative to `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`. `@niop/authorization`'s `package.json` `exports` map and M1-04 acceptance records remain untouched.
 
 ---
 
@@ -54,23 +55,32 @@
   - Strictly enforces supported JSON-compatible types (`null`, `boolean`, finite `number`, `string`, dense `Array.prototype` arrays without extra/symbol properties, enumerable `Object.prototype`/`null` objects without symbol keys) and exported complexity limits (`MAX_PAYLOAD_SCAN_NODES = 10_000`, `MAX_PAYLOAD_SCAN_DEPTH = 64`, `MAX_PAYLOAD_ARRAY_ITEMS = 1_000`, `MAX_PAYLOAD_OBJECT_PROPERTIES = 256`), with distinct non-sensitive reason codes (`cyclic_*`, `*_depth_limit_exceeded`, `*_complexity_limit_exceeded`, `*_collection_limit_exceeded`, `unsupported_*_object`, `*_accessor_property_forbidden`, `invalid_*_snapshot`, `uninspectable_*`).
   - **Object-width & Proxy limitations (explicit):** In pure JavaScript without native engine hooks, `Reflect.ownKeys()` materializes an object's own-key array before `MAX_PAYLOAD_OBJECT_PROPERTIES` can be checked; hostile Proxies whose reflection traps throw are caught and fail closed (`uninspectable_*`) rather than guaranteeing pre-trap identification.
 
+### Finding 5 & Revoked-Proxy Hardening — Outer Invocation-Envelope Inspection, Safe Type Validation & `AbortSignal` Contract ([runtime.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/agent-sdk/src/runtime.ts))
+- **Root Cause:** Following `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`, `BoundedAgentRuntime.invoke()` still directly accessed `request.tenantContext` and `request.agentId`, allowed prototype fallback via `readSafeOwnOrProtoDataProperty`, coerced `agentVersionProp.value` with `String(...)` prior to `typeof === "string"`, and read `reqAbortSignal?.aborted` directly without native brand validation. In addition, `validateEnvelopeContainer()` initially placed `Array.isArray(target)` outside its `try/catch` block, causing a revoked Proxy envelope (`TypeError` on `IsArray`) to escape instead of returning `"uninspectable_payload"`.
+- **Correction:**
+  - Added `validateEnvelopeContainer()` (covering `Array.isArray`, `Object.getPrototypeOf`, and `Reflect.ownKeys` inside a single `try/catch` boundary so revoked Proxy reflection failures return `"uninspectable_payload"`) and `readSafeOwnDataProperty()` requiring `request` (and `response`) to have `Object.prototype` or `null` prototype, zero symbol keys, and own enumerable data properties (`Object.getOwnPropertyDescriptor`, rejecting accessors via `input_accessor_property_forbidden` / `output_accessor_property_forbidden`, non-enumerable/unsupported properties via `unsupported_*_object`, and revoked Proxies / reflection traps via `uninspectable_input` / `uninspectable_model_output`) with zero prototype fallback.
+  - Inspected `tenantContext` and `agentId` safely through `readSafeOwnDataProperty` before `trustedContextVerifier.verify()` or audit recording, never forwarding uninspected caller strings/accessors to `auditSink` or `authorizationService`.
+  - Removed unsafe `String(...)` coercion on `agentVersion` and enforced strict type validation first across `agentId`, `agentVersion`, `moduleId`, `maxTokensOverride`, `input`, `allowedToolIds`, and `untrustedContext`, storing validated values in locals used exclusively downstream without invoking caller `toString()`, `valueOf()`, or `[Symbol.toPrimitive]()`.
+  - Added `validateSupportedAbortSignal()` checking same-realm native `AbortSignal.prototype`, absence of own string/event/aborted property shadows, and intrinsic `Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted").get.call(candidate)` brand verification, plus native `AbortSignal.prototype.addEventListener` / `removeEventListener` invocation — rejecting duck-typed/accessor/fake-prototype/cross-realm/proxy signals fail-closed with `invalid_abort_signal` without invoking getters while preserving normal cancellation and concurrency-slot settlement guarantees.
+
+### Finding 6 — Fail-Closed `allowedToolIds` Presence, Element & Canonical Tool-ID Validation ([manifest-validator.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/agent-sdk/src/manifest-validator.ts), [runtime.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/agent-sdk/src/runtime.ts))
+- **Root Cause:** `BoundedAgentRuntime.invoke()` only snapshotted `request.allowedToolIds` when `allowedToolsProp.present && Array.isArray(allowedToolsProp.value)`, silently ignoring present non-array values at envelope validation (and leaving `Array.isArray(allowedToolsProp.value)` unprotected against revoked Proxies), did not distinguish a genuinely absent `allowedToolIds` property from an explicitly supplied invalid restriction, and only checked non-empty trimmed strings instead of NIOP's canonical reference pattern.
+- **Correction:**
+  - Marked `allowedToolIds?: readonly string[]` on `AgentInvocationRequest` and exported canonical `isValidCanonicalReferenceId()` from `manifest-validator.ts` (`REF_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/`) so manifest and runtime allowlist checks enforce one consistent rule.
+  - Updated `invoke()` so: (a) when `allowedToolIds` is **genuinely absent** (`!allowedToolsProp.present`), `effectiveTools` preserves optional behavior by matching `manifest.allowedToolIds` without expansion; (b) when `allowedToolIds` is **present**, `Array.isArray` is checked inside `try/catch` (revoked Proxy fails closed as `uninspectable_input`), any non-array container (`"tool-search"`, `null`, `{}`, `42`, `true`, `undefined`) fails immediately with `invalid_tool_allowlist` and audit recorded; (c) array elements pass `snapshotAndInspectUntrustedPayload` (rejecting element getters without invocation) and every element in the frozen snapshot is validated via `isValidCanonicalReferenceId()` without coercion (`invalid_tool_allowlist` on numbers, `null`, objects, empty/whitespace/malformed IDs) before downstream readiness/auth/entitlement/model calls; and (d) valid empty `[]` restricts to zero tools while valid non-empty arrays intersect strictly with `manifest.allowedToolIds`.
+
 ---
 
-## 3. Files Modified on `test_dev` vs. `5d51c15f03a997098342f760efda2a6c35500be4` (Uncommitted)
-- **Modified:**
-  - `packages/authorization/src/identity.ts` (narrow backward-compatible M1-02 `VerifiedAuthenticationSnapshot` expansion + `deriveVerifiedTenantContext`)
-  - `packages/authorization/src/identity.test.ts` (unit & post-auth mutation tests for `deriveVerifiedTenantContext`)
-  - `packages/agent-sdk/package.json` (added `@niop/authorization` workspace dependency)
-  - `pnpm-lock.yaml` (linked `@niop/authorization` workspace dependency for `packages/agent-sdk`)
-  - `packages/agent-sdk/src/trusted-context.ts` (exclusive `deriveVerifiedTenantContext` provenance, removed `issueTrustedContext`)
-  - `packages/agent-sdk/src/runtime.ts` (immutable descriptor-safe TOCTOU-free request & model-output snapshotting, frozen `trustedContext.roles`)
+## 3. Files Modified on `test_dev` vs. `0e1cd971d0e2508ece4f2f06c945dcbd37886e14` (Uncommitted)
+- **Modified in this pass (uncommitted vs. `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`):**
+  - `packages/agent-sdk/src/manifest-validator.ts` (exported shared `isValidCanonicalReferenceId`)
+  - `packages/agent-sdk/src/runtime.ts` (own-descriptor envelope inspection, revoked-Proxy `Array.isArray` boundary protection, optional vs malformed `allowedToolIds` fail-closed validation, zero coercion, intrinsic `AbortSignal` validation)
+  - `packages/agent-sdk/src/agent-runtime.test.ts` (absent vs invalid container/element `allowedToolIds` regressions, revoked Proxy request & response envelope tests, envelope getters for all 9 fields, prototype/symbol checks, `toString`/`valueOf`/`Symbol.toPrimitive` zero-call coercion traps, fake/accessor/proxy/pre-aborted/in-flight `AbortSignal` tests)
   - `packages/agent-sdk/README.md`
-  - `packages/agent-sdk/src/agent-runtime.test.ts` (post-auth mutation matrix, no-invoke getter/accessor, Proxy, unsupported types, request TOCTOU, model-output TOCTOU, complexity & DAG bomb regressions)
-  - `apps/api/src/agent-manifests.test.ts` (verified default zero-option boundary enforces M1-02 provenance)
   - `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`
   - `specs/reports/M1-05_IMPLEMENTATION_REPORT.md`
-- **Untouched Pre-existing Untracked User File:** `M1-05-final-corrections.patch` (preserved without modification)
-- **Deleted:** None.
+- **Previously committed in `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`:** `packages/authorization/src/identity.ts`, `packages/authorization/src/identity.test.ts`, `packages/agent-sdk/package.json`, `pnpm-lock.yaml`, `packages/agent-sdk/src/trusted-context.ts`, `apps/api/src/agent-manifests.test.ts`, plus baseline runtime/test updates.
+- **Added / Deleted in this pass:** None.
 
 ---
 
@@ -80,23 +90,30 @@
 - **Finding 3 (`enforces exact modelVersion identity...` in [agent-runtime.test.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/agent-sdk/src/agent-runtime.test.ts)):** Passed — verified exact match completes with `modelIdentityVerified: true`, while mismatched (`model_version_mismatch`) and missing/blank (`missing_model_version`) fail closed with 0 usage events and `modelIdentityVerified: false` in audit metadata.
 - **Finding 4 & Finding B (`handles cyclic and deeply nested untrusted payloads...` & `eliminates TOCTOU mutations on request payloads and model outputs via immutable snapshots (Finding B)` in [agent-runtime.test.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/agent-sdk/src/agent-runtime.test.ts)):** Passed — verified async request mutation (`input`, `untrustedContext`, `allowedToolIds`) and async output mutation (`structuredOutput`, `proposedToolCalls`) cannot affect frozen snapshots (`Object.isFrozen` verified); dual mismatched `proposedToolCalls` fails with `malformed_tool_proposals`; getter/accessor properties on request or response never invoke getters (0 spy calls, `*_accessor_property_forbidden`); hostile Proxy reflection fails with `uninspectable_*`; unsupported types (`Date`, sparse arrays, Symbol keys, non-enumerable properties, `NaN`) fail with `unsupported_input_object` / `invalid_input_snapshot`; wide/deep/cyclic/DAG-bomb inputs and outputs fail closed with 0 unauthorized adapter calls / 0 usage events.
 
+- **Finding 5 & Revoked-Proxy Tests (`validates outer request envelope descriptors...` & `fails closed without uncaught TypeError for revoked Proxy request and response envelopes` in [agent-runtime.test.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/agent-sdk/src/agent-runtime.test.ts)):** Passed — verified getters across all 9 envelope fields (`tenantContext`, `agentId`, `agentVersion`, `moduleId`, `maxTokensOverride`, `abortSignal`, `input`, `allowedToolIds`, `untrustedContext`) are never invoked (`0` calls, `input_accessor_property_forbidden`); revoked Proxy request envelopes (`uninspectable_input`, 0 verifier/auth/model/usage calls), post-handoff revoked Proxy model response envelopes (`uninspectable_model_output`, 0 usage, failed audit `modelIdentityVerified: false`), and pre-revoked async response envelopes (`model_adapter_failed`, 0 usage) resolve without uncaught `TypeError`; prototype-inherited & symbol-keyed envelopes fail (`unsupported_input_object`); malicious `toString`/`valueOf`/`Symbol.toPrimitive` objects fail without calling coercion hooks; duck-typed/getter/fake-prototype/unbranded/proxy `AbortSignal`s fail (`invalid_abort_signal`, `0` getter/listener calls); pre-aborted & in-flight native signals cancel cleanly while retaining concurrency slots until uncooperative adapter settlement.
+
+- **Finding 6 (`distinguishes absent vs malformed allowedToolIds restrictions and enforces canonical tool-ID validation without coercion` in [agent-runtime.test.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/agent-sdk/src/agent-runtime.test.ts)):** Passed — verified present non-array containers (`"tool-search"`, `null`, `{}`, instrumented `toString`/`valueOf`/`Symbol.toPrimitive` object, `42`, `true`, `undefined`), revoked Proxy containers (`uninspectable_input`), invalid/mixed elements (`[123]`, `["tool-search", null]`, `[{}]`, coercion-trapped objects, `[""]`, `["   "]`, `[" tool-search "]`, `["tool/evil"]`, `["../tool-search"]`, `["tool search"]`), and element getters (`input_accessor_property_forbidden`, `0` invocations) fail closed with `0` model calls, `0` usage events, `0` proposed tool calls, and `0` succeeded audits; verified genuinely absent `allowedToolIds` applies manifest allowlist cleanly while `[]`, single-element subset, multi-element allowlists narrow strictly without expansion.
+
 ---
 
 ## 5. Verification Commands, Exit Codes & Stage Distinction
 
 | Command | Exit Code | Actual Outcome |
 |---|---:|---|
-| `pnpm build` | `0` | Built all 9 TypeScript workspace projects (`packages/*` + `apps/api`). |
-| `pnpm typecheck` | `0` | Strict `tsc --noEmit -p tsconfig.json` passed across all 9 TypeScript projects. |
-| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | **17 test files, 97 tests passed, 0 failed, 0 skipped:**<br/>- `packages/core-contracts`: 4 passed<br/>- `packages/storage-ports`: 3 passed<br/>- `packages/integration-sdk`: 3 passed<br/>- `packages/platform-orchestrator`: 7 passed<br/>- `packages/workflow-sdk`: 3 passed<br/>- `packages/authorization`: **31 passed** (`identity.test.ts` 11, `index.test.ts` 5, `policy.test.ts` 4, `rbac.test.ts` 11)<br/>- `packages/module-sdk`: 12 passed (`index.test.ts` 3, `extension-lifecycle.test.ts` 9)<br/>- `packages/agent-sdk`: **13 passed** (`index.test.ts` 3, `agent-runtime.test.ts` 10)<br/>- `apps/api`: **18 passed** (`main.test.ts` 14, `extension-manifests.test.ts` 2, `agent-manifests.test.ts` 2)<br/>- `tests/architecture.test.ts`: 3 passed |
-| `pnpm test:architecture` | `0` | **1 test file, 3 tests passed** (acyclic workspace deps; zero product/DB/framework imports). |
-| `git diff --check` | `0` | Zero whitespace errors or conflict markers. |
+| `pnpm --dir niop-mvp1 build` | `0` | Built all 9 TypeScript workspace projects (`packages/*` + `apps/api`). |
+| `pnpm --dir niop-mvp1 typecheck` | `0` | Strict `tsc --noEmit -p tsconfig.json` passed across all 9 TypeScript projects. |
+| `pnpm --dir niop-mvp1 test` (`pnpm -r test && pnpm test:architecture`) | `0` | **17 test files, 100 tests passed, 0 failed, 0 skipped:**<br/>- `packages/core-contracts`: 4 passed<br/>- `packages/storage-ports`: 3 passed<br/>- `packages/integration-sdk`: 3 passed<br/>- `packages/platform-orchestrator`: 7 passed<br/>- `packages/workflow-sdk`: 3 passed<br/>- `packages/authorization`: **31 passed** (`identity.test.ts` 11, `index.test.ts` 5, `policy.test.ts` 4, `rbac.test.ts` 11)<br/>- `packages/module-sdk`: 12 passed (`index.test.ts` 3, `extension-lifecycle.test.ts` 9)<br/>- `packages/agent-sdk`: **16 passed** (`index.test.ts` 3, `agent-runtime.test.ts` 13)<br/>- `apps/api`: **18 passed** (`main.test.ts` 14, `extension-manifests.test.ts` 2, `agent-manifests.test.ts` 2)<br/>- `tests/architecture.test.ts`: 3 passed |
+| `pnpm --dir niop-mvp1 test:architecture` | `0` | **1 test file, 3 tests passed** (acyclic workspace deps; zero product/DB/framework imports). |
+| `pnpm --dir niop-mvp1 --filter @niop/agent-sdk test` | `0` | **2 test files, 16 tests passed, 0 failed, 0 skipped**. |
+| `git -C niop-mvp1 diff --check` | `0` | Zero whitespace errors or conflict markers. |
 
 ### Evidence & Stage Distinction
-- **Implemented:** All M1-05 core modules, M1-02 complete sealed snapshot support (`identity.ts`), and Finding A/B TOCTOU & provenance fixes (`trusted-context.ts`, `runtime.ts`).
-- **Unit Tested:** All `@niop/authorization` (31 tests) and `@niop/agent-sdk` (13 tests) unit/security/regression cases.
-- **Contract Tested:** Architecture boundary test (`tests/architecture.test.ts`, 3 tests) and `@niop/api` cross-milestone integration (`agent-manifests.test.ts`, 2 tests wiring M1-02 `IdentityAuthenticationPipeline`, M1-03 RBAC, M1-04 entitlements, and M1-05 runtime).
-- **Runtime Verified:** In-process deterministic Vitest execution of `BoundedAgentRuntime`, `AgentCatalogRegistry`, `AgentEvaluationHarness`, and `IdentityAuthenticationPipeline` using explicit `mode: "mock"` adapters.
+- **Implemented:** All M1-05 core modules, M1-02 sealed runtime snapshot (`identity.ts` committed in `0e1cd971...`), TOCTOU-free payload snapshotting (`0e1cd971...`), and outer invocation-envelope / revoked-Proxy / `allowedToolIds` / coercion / intrinsic `AbortSignal` hardening (`manifest-validator.ts`, `runtime.ts` uncommitted).
+- **Built & Typechecked:** All 9 TypeScript workspace projects pass `pnpm build` and strict `pnpm typecheck` (`exit 0`).
+- **Unit Tested:** All `@niop/authorization` (31 tests) and `@niop/agent-sdk` (16 tests) unit/security/regression cases.
+- **Architecture Tested:** `tests/architecture.test.ts` (3 tests passed; acyclic deps and zero forbidden imports).
+- **Runtime Verified (In-Process Mock):** Deterministic in-process Vitest execution of `BoundedAgentRuntime`, `AgentCatalogRegistry`, `AgentEvaluationHarness`, and `IdentityAuthenticationPipeline` using explicit `mode: "mock"` adapters (and `apps/api` integration tests `agent-manifests.test.ts` wiring M1-02/M1-03/M1-04/M1-05).
+- **Pending Independent Review / Owner Acceptance:** M1-05 corrective work remains **pending independent review** and **pending explicit owner acceptance** (not self-accepted).
 - **Not Verified:** Live HTTP server binding/network calls (blocked by Windows sandbox loopback TCP `EACCES`; `main.test.ts` invokes `handleRequest` directly); `apps/ai-service` Python tests (outside M1-05 scope); live third-party LLM provider calls.
 - **Deferred:** Tool execution broker & approval engine (M1-08), durable persistence (M1-09 / ADR-008 Option A), concrete LLM provider adapters & full retrieval/injection corpus (M1-11), completion of NIOP draft manifests in `agents/*/agent.json` (M1-10/M1-11), and formal owner acceptance.
 
@@ -104,8 +121,9 @@
 
 ## 6. Governance, Limitations & Recommendation
 - **Known Limitations:**
+  - Same-realm native `AbortSignal` (`Object.getPrototypeOf(candidate) === AbortSignal.prototype` + native internal brand check) is strictly enforced; cross-realm `AbortSignal` instances (e.g., `vm` contexts) fail closed with `invalid_abort_signal`.
   - Uncooperative adapters that ignore `AbortSignal` and never settle keep their concurrency slot occupied fail-closed in-process.
-  - Pure JavaScript `Reflect.ownKeys()` materializes an object's key array before `MAX_PAYLOAD_OBJECT_PROPERTIES` can be enforced, and arbitrary hostile Proxy traps cannot always be identified prior to invoking a reflection trap (trap exceptions are caught and fail closed as `uninspectable_*`).
+  - Pure JavaScript `Reflect.ownKeys()` materializes an object's key array before `MAX_PAYLOAD_OBJECT_PROPERTIES` can be enforced, and arbitrary hostile Proxy traps cannot always be identified prior to invoking a reflection trap (trap exceptions are caught and fail closed as `uninspectable_*` / `invalid_abort_signal`).
   - Post-call `outputTokens` checking depends on optional `ModelCompletionResponse.outputTokens` (`tokenUsageVerified`, with opt-in `requireTokenUsage: true`); `maxInputBytes`/`maxOutputBytes` are always enforced.
   - Repository draft files `agents/*/agent.json` remain incomplete drafts without M1-05 governance fields (verified failing closed until M1-10/M1-11).
   - Process-local in-memory state under ADR-008 Option A only (ephemeral across restarts/instances).

@@ -2178,4 +2178,676 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
       "untrusted_authentication_context"
     );
   });
+
+  it("validates outer request envelope descriptors, rejects coercion hooks, and authenticates AbortSignal contracts safely", async () => {
+    const authService = makeAuthService();
+    const { ports } = makeFixtureEnv();
+    const catalog = new AgentCatalogRegistry({ authorizationService: authService, validationPorts: ports });
+    await catalog.registerVersion(
+      platReg,
+      makeManifest({
+        maxExecutionMs: 250,
+        concurrencyBudget: 1,
+        allowedToolIds: ["tool-search"],
+      })
+    );
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "sub");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "app");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "en");
+
+    const completeSpy = vi.fn(
+      async (req: ModelCompletionRequest): Promise<ModelCompletionResponse> => {
+        if (req.userContent.includes("wait-abort")) {
+          return new Promise<ModelCompletionResponse>(() => {
+            // Uncooperative promise ignoring AbortSignal until explicitly cancelled via outer signal.
+          });
+        }
+        return {
+          providerId: "provider-mock-a",
+          modelVersion: "mock-model-2026",
+          mode: "mock",
+          structuredOutput: { answer: "envelope-ok" },
+          outputTokens: 10,
+        };
+      }
+    );
+    const runtime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([
+        ["provider-mock-a", { providerId: "provider-mock-a", mode: "mock", complete: completeSpy }],
+      ]),
+    });
+
+    // 1. Accessor/getter properties on EVERY caller-controlled envelope field are never invoked.
+    const envelopeFields = [
+      "tenantContext",
+      "agentId",
+      "agentVersion",
+      "moduleId",
+      "maxTokensOverride",
+      "abortSignal",
+      "input",
+      "allowedToolIds",
+      "untrustedContext",
+    ] as const;
+
+    for (const field of envelopeFields) {
+      const getterSpy = vi.fn(() => {
+        throw new Error(`unexpected_${field}_getter_invoked`);
+      });
+      const req: Record<string, unknown> = {
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "hi" },
+        allowedToolIds: [],
+      };
+      Object.defineProperty(req, field, {
+        enumerable: true,
+        configurable: true,
+        get: getterSpy,
+      });
+
+      const res = await runtime.invoke(req as unknown as Parameters<typeof runtime.invoke>[0]);
+      expect(res).toEqual({
+        status: "refused",
+        reasonCode: "input_accessor_property_forbidden",
+      });
+      expect(res.proposedToolCalls).toBeUndefined();
+      expect(getterSpy).toHaveBeenCalledTimes(0);
+    }
+
+    // Prototype-inherited security fields and Symbol-keyed request envelopes fail closed.
+    const protoReq = Object.create({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "proto" },
+      allowedToolIds: [],
+    });
+    expect(await runtime.invoke(protoReq)).toEqual({
+      status: "refused",
+      reasonCode: "unsupported_input_object",
+    });
+
+    const symReq: Record<string | symbol, unknown> = {
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "sym" },
+      allowedToolIds: [],
+      [Symbol("sneaky")]: "x",
+    };
+    expect(await runtime.invoke(symReq as unknown as Parameters<typeof runtime.invoke>[0])).toEqual({
+      status: "refused",
+      reasonCode: "unsupported_input_object",
+    });
+
+    // 2. Malicious values with toString / valueOf / Symbol.toPrimitive never get coerced.
+    const createCoercionTrap = () => {
+      const toStringSpy = vi.fn(() => "1.0.0");
+      const valueOfSpy = vi.fn(() => 64);
+      const toPrimitiveSpy = vi.fn(() => "1.0.0");
+      const obj = {
+        toString: toStringSpy,
+        valueOf: valueOfSpy,
+        [Symbol.toPrimitive]: toPrimitiveSpy,
+      };
+      return { obj, toStringSpy, valueOfSpy, toPrimitiveSpy };
+    };
+
+    const verTrap = createCoercionTrap();
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        agentVersion: verTrap.obj as unknown as string,
+        input: { query: "ver-trap" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_invocation_request" });
+    expect(verTrap.toStringSpy).toHaveBeenCalledTimes(0);
+    expect(verTrap.valueOfSpy).toHaveBeenCalledTimes(0);
+    expect(verTrap.toPrimitiveSpy).toHaveBeenCalledTimes(0);
+
+    const modTrap = createCoercionTrap();
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        moduleId: modTrap.obj as unknown as string,
+        input: { query: "mod-trap" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_invocation_request" });
+    expect(modTrap.toStringSpy).toHaveBeenCalledTimes(0);
+    expect(modTrap.valueOfSpy).toHaveBeenCalledTimes(0);
+    expect(modTrap.toPrimitiveSpy).toHaveBeenCalledTimes(0);
+
+    const tokTrap = createCoercionTrap();
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        maxTokensOverride: tokTrap.obj as unknown as number,
+        input: { query: "tok-trap" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_token_budget" });
+    expect(tokTrap.toStringSpy).toHaveBeenCalledTimes(0);
+    expect(tokTrap.valueOfSpy).toHaveBeenCalledTimes(0);
+    expect(tokTrap.toPrimitiveSpy).toHaveBeenCalledTimes(0);
+
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        agentVersion: ["1.0.0"] as unknown as string,
+        input: { query: "arr-ver" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_invocation_request" });
+
+    // 3. AbortSignal strict validation without duck-typing or getter invocation.
+    const plainAbortedGetterSpy = vi.fn(() => true);
+    const plainSignalObj = {};
+    Object.defineProperty(plainSignalObj, "aborted", {
+      enumerable: true,
+      get: plainAbortedGetterSpy,
+    });
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        abortSignal: plainSignalObj as unknown as AbortSignal,
+        input: { query: "fake-sig" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_abort_signal" });
+    expect(plainAbortedGetterSpy).toHaveBeenCalledTimes(0);
+
+    const fakeAddListenerSpy = vi.fn();
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        abortSignal: {
+          aborted: false,
+          addEventListener: fakeAddListenerSpy,
+        } as unknown as AbortSignal,
+        input: { query: "duck-sig" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_abort_signal" });
+    expect(fakeAddListenerSpy).toHaveBeenCalledTimes(0);
+
+    // Forged prototype inheriting AbortSignal.prototype with own getter trap or missing native brand.
+    const forgedProtoGetterSpy = vi.fn(() => true);
+    const forgedProtoSignal = Object.create(AbortSignal.prototype);
+    Object.defineProperty(forgedProtoSignal, "aborted", {
+      enumerable: true,
+      get: forgedProtoGetterSpy,
+    });
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        abortSignal: forgedProtoSignal as AbortSignal,
+        input: { query: "forged-proto-sig" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_abort_signal" });
+    expect(forgedProtoGetterSpy).toHaveBeenCalledTimes(0);
+
+    const unbrandedProtoSignal = Object.create(AbortSignal.prototype);
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        abortSignal: unbrandedProtoSignal as AbortSignal,
+        input: { query: "unbranded-proto-sig" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_abort_signal" });
+
+    // Proxy wrapping native AbortSignal whose trap throws fails closed cleanly.
+    const proxySignal = new Proxy(new AbortController().signal, {
+      getPrototypeOf() {
+        throw new Error("proxy_signal_boom");
+      },
+    });
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        abortSignal: proxySignal,
+        input: { query: "proxy-sig" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_abort_signal" });
+
+    // Pre-aborted genuine native AbortSignal fails closed BEFORE calling model adapter.
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        abortSignal: AbortSignal.abort("already-aborted"),
+        input: { query: "pre-aborted" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "failed", reasonCode: "execution_cancelled" });
+
+    // Zero model calls and zero usage events across all rejected envelope/signal checks.
+    expect(completeSpy).toHaveBeenCalledTimes(0);
+    expect(runtime.getUsageEvents()).toHaveLength(0);
+
+    // Genuine non-aborted native AbortSignal succeeds.
+    const goodController = new AbortController();
+    const okRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      abortSignal: goodController.signal,
+      input: { query: "valid-signal" },
+      allowedToolIds: [],
+    });
+    expect(okRes.status).toBe("completed");
+    expect(completeSpy).toHaveBeenCalledTimes(1);
+
+    // Genuine native AbortSignal cancels an in-flight execution cleanly.
+    let settleHungAdapter!: () => void;
+    const hungCompleteSpy = vi.fn(
+      () =>
+        new Promise<ModelCompletionResponse>((resolve) => {
+          settleHungAdapter = () =>
+            resolve({
+              providerId: "provider-mock-a",
+              modelVersion: "mock-model-2026",
+              mode: "mock",
+              structuredOutput: { answer: "too-late" },
+              outputTokens: 5,
+            });
+        })
+    );
+    const cancelRuntime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([
+        [
+          "provider-mock-a",
+          { providerId: "provider-mock-a", mode: "mock", complete: hungCompleteSpy },
+        ],
+      ]),
+    });
+
+    const cancelCtrl = new AbortController();
+    const inflightPromise = cancelRuntime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      abortSignal: cancelCtrl.signal,
+      input: { query: "wait-abort" },
+      allowedToolIds: [],
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    cancelCtrl.abort("caller-cancel");
+    expect(await inflightPromise).toEqual({
+      status: "failed",
+      reasonCode: "execution_cancelled",
+    });
+    // Concurrency slot remains occupied until uncooperative adapter settles, then releases cleanly.
+    expect(cancelRuntime.getActiveConcurrencySnapshot().activeByAgent["agent-alpha"]).toBe(1);
+    settleHungAdapter();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cancelRuntime.getActiveConcurrencySnapshot().activeByAgent["agent-alpha"]).toBeUndefined();
+  });
+
+  it("fails closed without uncaught TypeError for revoked Proxy request and response envelopes", async () => {
+    const authSpy = vi.fn(makeAuthService().authorize);
+    const spiedAuth: AuthorizationServicePort = { authorize: authSpy };
+    const verifySpy = vi.fn((ctx: unknown) => contextBoundary.verifier.verify(ctx));
+    const spiedVerifier = { verify: verifySpy };
+    const { ports } = makeFixtureEnv();
+    const catalog = new AgentCatalogRegistry({
+      authorizationService: makeAuthService(),
+      validationPorts: ports,
+    });
+    await catalog.registerVersion(platReg, makeManifest({ allowedToolIds: [] }));
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "sub");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "app");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "en");
+
+    // Test A: revoked Proxy as request envelope fails closed cleanly before verifier/auth/model.
+    const reqCompleteSpy = vi.fn(
+      async (): Promise<ModelCompletionResponse> => ({
+        providerId: "provider-mock-a",
+        modelVersion: "mock-model-2026",
+        mode: "mock",
+        structuredOutput: { answer: "should-not-run" },
+        outputTokens: 5,
+      })
+    );
+    const reqRuntime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: spiedVerifier,
+      authorizationService: spiedAuth,
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([
+        [
+          "provider-mock-a",
+          { providerId: "provider-mock-a", mode: "mock", complete: reqCompleteSpy },
+        ],
+      ]),
+    });
+
+    const revocableReq = Proxy.revocable({}, {});
+    revocableReq.revoke();
+    const revokedReqRes = await reqRuntime.invoke(
+      revocableReq.proxy as unknown as Parameters<typeof reqRuntime.invoke>[0]
+    );
+    expect(revokedReqRes).toEqual({
+      status: "refused",
+      reasonCode: "uninspectable_input",
+    });
+    expect(revokedReqRes.proposedToolCalls).toBeUndefined();
+    expect(verifySpy).toHaveBeenCalledTimes(0);
+    expect(authSpy).toHaveBeenCalledTimes(0);
+    expect(reqCompleteSpy).toHaveBeenCalledTimes(0);
+    expect(reqRuntime.getUsageEvents()).toHaveLength(0);
+
+    // Test B1: Proxy revoked at final Promise.race handoff to validateEnvelopeContainer(response) fails closed cleanly.
+    let thenChecks = 0;
+    const revocablePostResolve = Proxy.revocable(
+      {},
+      {
+        get(target, prop, receiver) {
+          if (prop === "then") {
+            thenChecks += 1;
+            if (thenChecks === 4) {
+              revocablePostResolve.revoke();
+            }
+            return undefined;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }
+    );
+    const postResolveRevokedAdapter: ModelAdapterPort = {
+      providerId: "provider-mock-a",
+      mode: "mock",
+      complete: (() =>
+        revocablePostResolve.proxy as unknown as ModelCompletionResponse) as unknown as ModelAdapterPort["complete"],
+    };
+    const resRuntime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: makeAuthService(),
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([["provider-mock-a", postResolveRevokedAdapter]]),
+    });
+
+    const revokedOutRes = await resRuntime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "revoked-response" },
+      allowedToolIds: [],
+    });
+    expect(revokedOutRes).toEqual({
+      status: "failed",
+      reasonCode: "uninspectable_model_output",
+    });
+    expect(revokedOutRes.proposedToolCalls).toBeUndefined();
+    expect(resRuntime.getUsageEvents()).toHaveLength(0);
+    const audits = resRuntime.getAuditEvents();
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.outcome).toBe("failed");
+    expect(audits[0]?.reasonCode).toBe("uninspectable_model_output");
+    expect(audits[0]?.tenantId).toBe("tenant_a");
+    expect(audits[0]?.actorId).toBe("u_tenant_a");
+    expect(audits[0]?.metadataAllowlist.modelIdentityVerified).toBe(false);
+
+    // Test B2: Proxy already revoked before async resolution also fails closed without uncaught TypeError.
+    const revocableAsync = Proxy.revocable({}, {});
+    revocableAsync.revoke();
+    const asyncRevokedRuntime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: makeAuthService(),
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([
+        [
+          "provider-mock-a",
+          {
+            providerId: "provider-mock-a",
+            mode: "mock",
+            complete: async () => revocableAsync.proxy as unknown as ModelCompletionResponse,
+          },
+        ],
+      ]),
+    });
+    const asyncRevokedRes = await asyncRevokedRuntime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "revoked-async-response" },
+      allowedToolIds: [],
+    });
+    expect(asyncRevokedRes).toEqual({
+      status: "failed",
+      reasonCode: "model_adapter_failed",
+    });
+    expect(asyncRevokedRes.proposedToolCalls).toBeUndefined();
+    expect(asyncRevokedRuntime.getUsageEvents()).toHaveLength(0);
+  });
+
+  it("distinguishes absent vs malformed allowedToolIds restrictions and enforces canonical tool-ID validation without coercion", async () => {
+    const authService = makeAuthService();
+    const { ports } = makeFixtureEnv();
+    const catalog = new AgentCatalogRegistry({
+      authorizationService: authService,
+      validationPorts: ports,
+    });
+    await catalog.registerVersion(
+      platReg,
+      makeManifest({
+        allowedToolIds: ["tool-search", "tool-read"],
+      })
+    );
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "sub");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "app");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "en");
+
+    let proposedTool = "tool-search";
+    const completeSpy = vi.fn(
+      async (): Promise<ModelCompletionResponse> => ({
+        providerId: "provider-mock-a",
+        modelVersion: "mock-model-2026",
+        mode: "mock",
+        structuredOutput: {
+          answer: "ok",
+          proposedToolCalls: [{ toolId: proposedTool, input: { q: "test" } }],
+        },
+        outputTokens: 10,
+      })
+    );
+
+    const runtime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([
+        [
+          "provider-mock-a",
+          { providerId: "provider-mock-a", mode: "mock", complete: completeSpy },
+        ],
+      ]),
+    });
+
+    // 1. Invalid non-array container values when `allowedToolIds` property is present must fail closed.
+    const coercionSpy = vi.fn(() => "tool-search");
+    const invalidContainers: unknown[] = [
+      "tool-search",
+      null,
+      {},
+      { toString: coercionSpy, valueOf: coercionSpy, [Symbol.toPrimitive]: coercionSpy },
+      42,
+      true,
+      undefined,
+    ];
+    for (const badContainer of invalidContainers) {
+      const res = await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "bad-container" },
+        allowedToolIds: badContainer as unknown as readonly string[],
+      });
+      expect(res).toEqual({ status: "refused", reasonCode: "invalid_tool_allowlist" });
+      expect(res.proposedToolCalls).toBeUndefined();
+    }
+    expect(coercionSpy).toHaveBeenCalledTimes(0);
+
+    // Revoked Proxy container fails closed cleanly without uncaught TypeError.
+    const revocableTools = Proxy.revocable([], {});
+    revocableTools.revoke();
+    const revokedToolsRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "revoked-tools" },
+      allowedToolIds: revocableTools.proxy as unknown as readonly string[],
+    });
+    expect(revokedToolsRes).toEqual({ status: "refused", reasonCode: "uninspectable_input" });
+    expect(revokedToolsRes.proposedToolCalls).toBeUndefined();
+
+    // 2. Invalid array elements must never be coerced, ignored, or allowed to fall back.
+    const invalidElementsCases: unknown[][] = [
+      [123],
+      ["tool-search", null],
+      [{}],
+      [""],
+      ["   "],
+      [" tool-search "],
+      ["tool/evil"],
+      ["../tool-search"],
+      ["tool search"],
+    ];
+    for (const badArray of invalidElementsCases) {
+      const res = await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "bad-element" },
+        allowedToolIds: badArray as unknown as readonly string[],
+      });
+      expect(res).toEqual({ status: "refused", reasonCode: "invalid_tool_allowlist" });
+      expect(res.proposedToolCalls).toBeUndefined();
+    }
+
+    const elementCoercionSpy = vi.fn(() => "tool-search");
+    const elementTrapRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "bad-element-coercion" },
+      allowedToolIds: [
+        { toString: elementCoercionSpy, valueOf: elementCoercionSpy, [Symbol.toPrimitive]: elementCoercionSpy },
+      ] as unknown as readonly string[],
+    });
+    expect(elementTrapRes).toEqual({ status: "refused", reasonCode: "unsupported_input_object" });
+    expect(elementTrapRes.proposedToolCalls).toBeUndefined();
+    expect(elementCoercionSpy).toHaveBeenCalledTimes(0);
+
+    // Element-level getter inside `allowedToolIds` array is never invoked.
+    const elemGetterSpy = vi.fn(() => "tool-search");
+    const arrWithGetter: unknown[] = [];
+    Object.defineProperty(arrWithGetter, 0, {
+      enumerable: true,
+      get: elemGetterSpy,
+    });
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "getter-element" },
+        allowedToolIds: arrWithGetter as unknown as readonly string[],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_accessor_property_forbidden" });
+    expect(elemGetterSpy).toHaveBeenCalledTimes(0);
+
+    // Zero model invocations, zero usage events, and zero succeeded audits for all invalid cases.
+    expect(completeSpy).toHaveBeenCalledTimes(0);
+    expect(runtime.getUsageEvents()).toHaveLength(0);
+    expect(runtime.getAuditEvents().every((e) => e.outcome === "denied")).toBe(true);
+
+    // 3. Genuinely absent `allowedToolIds` property preserves optional behavior using manifest allowlist.
+    proposedTool = "tool-read";
+    const absentRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "absent-allowlist" },
+    });
+    expect(absentRes.status).toBe("completed");
+    expect(absentRes.proposedToolCalls).toEqual([{ toolId: "tool-read", input: { q: "test" } }]);
+
+    // 4. Empty array permits zero tools (narrows completely).
+    const emptyRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "empty-allowlist" },
+      allowedToolIds: [],
+    });
+    expect(emptyRes).toEqual({ status: "refused", reasonCode: "undeclared_tool_proposed:tool-read" });
+
+    // 5. Strict subset single-element restriction applies intersection (blocks tool-read, permits tool-search).
+    const subsetBlocked = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "subset-blocked" },
+      allowedToolIds: ["tool-search"],
+    });
+    expect(subsetBlocked).toEqual({ status: "refused", reasonCode: "undeclared_tool_proposed:tool-read" });
+
+    proposedTool = "tool-search";
+    const subsetOk = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "subset-ok" },
+      allowedToolIds: ["tool-search"],
+    });
+    expect(subsetOk.status).toBe("completed");
+    expect(subsetOk.proposedToolCalls).toEqual([{ toolId: "tool-search", input: { q: "test" } }]);
+
+    // 6. Valid multi-element restriction permits both manifest tools.
+    proposedTool = "tool-read";
+    const multiOk = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "multi-ok" },
+      allowedToolIds: ["tool-search", "tool-read"],
+    });
+    expect(multiOk.status).toBe("completed");
+    expect(multiOk.proposedToolCalls).toEqual([{ toolId: "tool-read", input: { q: "test" } }]);
+
+    // 7. Caller cannot expand beyond manifest allowlist.
+    const expandDenied = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "expand-denied" },
+      allowedToolIds: ["tool-search", "tool-admin"],
+    });
+    expect(expandDenied).toEqual({
+      status: "refused",
+      reasonCode: "undeclared_tool_requested:tool-admin",
+    });
+  });
 });
