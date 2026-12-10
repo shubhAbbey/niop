@@ -11,14 +11,78 @@ import type { RbacDirectoryPort } from "./rbac.js";
 
 export interface ExceptionalSelfApprovalPolicy {
   readonly id: string;
+  readonly tenantId: Identifier;
   readonly action: string;
   readonly authorizedActorIds: readonly Identifier[];
+  readonly resourceTypes?: readonly string[];
   readonly reason: string;
 }
 
 export interface ContextualPolicyEvaluatorOptions {
   readonly rules?: readonly PolicyRule[];
   readonly exceptionalSelfApprovalPolicies?: readonly ExceptionalSelfApprovalPolicy[];
+}
+
+function freezePolicyRule(rule: PolicyRule): PolicyRule {
+  return Object.freeze({
+    id: rule.id,
+    effect: rule.effect,
+    ...(rule.actions !== undefined ? { actions: Object.freeze([...rule.actions]) } : {}),
+    ...(rule.resourceTypes !== undefined ? { resourceTypes: Object.freeze([...rule.resourceTypes]) } : {}),
+    ...(rule.riskLevels !== undefined ? { riskLevels: Object.freeze([...rule.riskLevels]) } : {}),
+    ...(rule.channels !== undefined ? { channels: Object.freeze([...rule.channels]) } : {}),
+    ...(rule.requireMfaForRoles !== undefined
+      ? { requireMfaForRoles: Object.freeze([...rule.requireMfaForRoles]) }
+      : {}),
+    ...(rule.obligations !== undefined ? { obligations: Object.freeze([...rule.obligations]) } : {}),
+    ...(rule.reason !== undefined ? { reason: rule.reason } : {}),
+  });
+}
+
+function validateAndFreezeExceptionalPolicy(
+  policy: ExceptionalSelfApprovalPolicy
+): ExceptionalSelfApprovalPolicy {
+  if (
+    typeof policy.id !== "string" ||
+    !policy.id.trim() ||
+    typeof policy.tenantId !== "string" ||
+    !policy.tenantId.trim() ||
+    typeof policy.action !== "string" ||
+    !policy.action.trim() ||
+    typeof policy.reason !== "string" ||
+    !policy.reason.trim()
+  ) {
+    throw new Error("invalid_exceptional_self_approval_policy");
+  }
+  if (!Array.isArray(policy.authorizedActorIds) || policy.authorizedActorIds.length === 0) {
+    throw new Error("invalid_exceptional_self_approval_policy");
+  }
+  for (const actorId of policy.authorizedActorIds) {
+    if (typeof actorId !== "string" || !actorId.trim()) {
+      throw new Error("invalid_exceptional_self_approval_policy");
+    }
+  }
+  let frozenResourceTypes: readonly string[] | undefined;
+  if (policy.resourceTypes !== undefined) {
+    if (!Array.isArray(policy.resourceTypes) || policy.resourceTypes.length === 0) {
+      throw new Error("invalid_exceptional_self_approval_policy");
+    }
+    for (const rt of policy.resourceTypes) {
+      if (typeof rt !== "string" || !rt.trim()) {
+        throw new Error("invalid_exceptional_self_approval_policy");
+      }
+    }
+    frozenResourceTypes = Object.freeze([...policy.resourceTypes]);
+  }
+
+  return Object.freeze({
+    id: policy.id,
+    tenantId: policy.tenantId,
+    action: policy.action,
+    authorizedActorIds: Object.freeze([...policy.authorizedActorIds]),
+    ...(frozenResourceTypes !== undefined ? { resourceTypes: frozenResourceTypes } : {}),
+    reason: policy.reason,
+  });
 }
 
 function matchesRule(rule: PolicyRule, input: PolicyEvaluationContext): boolean {
@@ -52,8 +116,8 @@ function matchesRule(rule: PolicyRule, input: PolicyEvaluationContext): boolean 
 /**
  * Contextual policy evaluator enforcing tenant isolation, server-derived
  * approver identity, separation of duties (no caller-controlled self-approval
- * bypass), privileged MFA assurance, risk-level approval defaults, and explicit
- * deny-overrides-allow rules.
+ * bypass), deeply frozen immutable policy configuration, scoped exceptional
+ * self-approval, privileged MFA assurance, and risk-level approval defaults.
  */
 export class ContextualPolicyEvaluator implements PolicyEvaluatorPort {
   private readonly rules: readonly PolicyRule[];
@@ -61,13 +125,13 @@ export class ContextualPolicyEvaluator implements PolicyEvaluatorPort {
 
   constructor(rulesOrOptions: readonly PolicyRule[] | ContextualPolicyEvaluatorOptions = []) {
     if (Array.isArray(rulesOrOptions)) {
-      this.rules = rulesOrOptions.map((r) => structuredClone(r));
-      this.exceptionalSelfApprovalPolicies = [];
+      this.rules = Object.freeze(rulesOrOptions.map((r) => freezePolicyRule(r)));
+      this.exceptionalSelfApprovalPolicies = Object.freeze([]);
     } else {
       const opts = rulesOrOptions as ContextualPolicyEvaluatorOptions;
-      this.rules = (opts.rules ?? []).map((r) => structuredClone(r));
-      this.exceptionalSelfApprovalPolicies = (opts.exceptionalSelfApprovalPolicies ?? []).map((p) =>
-        structuredClone(p)
+      this.rules = Object.freeze((opts.rules ?? []).map((r) => freezePolicyRule(r)));
+      this.exceptionalSelfApprovalPolicies = Object.freeze(
+        (opts.exceptionalSelfApprovalPolicies ?? []).map((p) => validateAndFreezeExceptionalPolicy(p))
       );
     }
   }
@@ -116,8 +180,12 @@ export class ContextualPolicyEvaluator implements PolicyEvaluatorPort {
       input.requestedBy !== undefined && tenantContext.actorId === input.requestedBy
         ? this.exceptionalSelfApprovalPolicies.find(
             (policy) =>
+              policy.tenantId === tenantContext.tenantId &&
+              policy.tenantId === resourceTenantId &&
               policy.action === input.action &&
-              policy.authorizedActorIds.includes(tenantContext.actorId)
+              policy.authorizedActorIds.includes(tenantContext.actorId) &&
+              (policy.resourceTypes === undefined ||
+                (input.resourceType !== undefined && policy.resourceTypes.includes(input.resourceType)))
           )
         : undefined;
 

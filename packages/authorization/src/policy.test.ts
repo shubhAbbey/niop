@@ -166,13 +166,48 @@ describe("M1-03 ContextualPolicyEvaluator & RbacAuthorizationService", () => {
     expect(distinctApprover.obligations).toContain("require_human_approval");
   });
 
-  it("supports separately configured, explicitly authorized exceptional self-approval policy only", async () => {
+  it("supports separately configured, scoped, immutable exceptional self-approval policy only", async () => {
+    const actorList = ["u_manager"];
+    const policyInput = {
+      id: "exc_breakglass_manager",
+      tenantId: "tenant_a",
+      action: "workflow.approve",
+      authorizedActorIds: actorList,
+      resourceTypes: ["workflow"],
+      reason: "Owner-approved breakglass exception",
+    };
+    const evaluator = new ContextualPolicyEvaluator({
+      exceptionalSelfApprovalPolicies: [policyInput],
+    });
+
+    // Post-initialization mutation of caller arrays/objects cannot alter evaluator config.
+    actorList.push("u_attacker");
+    policyInput.tenantId = "tenant_b";
+
+    // Internal frozen configuration also resists direct runtime mutation attempts.
+    const internalPolicies = (
+      evaluator as unknown as {
+        exceptionalSelfApprovalPolicies: readonly { authorizedActorIds: string[]; tenantId: string }[];
+      }
+    ).exceptionalSelfApprovalPolicies;
+    expect(Object.isFrozen(internalPolicies)).toBe(true);
+    expect(Object.isFrozen(internalPolicies[0])).toBe(true);
+    expect(Object.isFrozen(internalPolicies[0]!.authorizedActorIds)).toBe(true);
+    expect(() => {
+      internalPolicies[0]!.authorizedActorIds.push("u_attacker");
+    }).toThrow(TypeError);
+    expect(() => {
+      internalPolicies[0]!.tenantId = "tenant_b";
+    }).toThrow(TypeError);
+
     const service = makeService({
       exceptionalSelfApprovalPolicies: [
         {
           id: "exc_breakglass_manager",
+          tenantId: "tenant_a",
           action: "workflow.approve",
           authorizedActorIds: ["u_manager"],
+          resourceTypes: ["workflow"],
           reason: "Owner-approved breakglass exception",
         },
       ],
@@ -181,6 +216,7 @@ describe("M1-03 ContextualPolicyEvaluator & RbacAuthorizationService", () => {
     const authorizedException = await service.authorize({
       tenantContext: approverCtx,
       action: "workflow.approve",
+      resourceType: "workflow",
       resourceTenantId: "tenant_a",
       requestedBy: "u_manager",
       riskLevel: "high_impact",
@@ -193,11 +229,61 @@ describe("M1-03 ContextualPolicyEvaluator & RbacAuthorizationService", () => {
     const wrongAction = await service.authorize({
       tenantContext: approverCtx,
       action: "documents.export",
+      resourceType: "workflow",
       resourceTenantId: "tenant_a",
       requestedBy: "u_manager",
     });
     expect(wrongAction.allowed).toBe(false);
     expect(wrongAction.reason).toBe("self_approval_forbidden");
+
+    // Out-of-scope resourceType is denied.
+    const wrongResourceType = await service.authorize({
+      tenantContext: approverCtx,
+      action: "workflow.approve",
+      resourceType: "document",
+      resourceTenantId: "tenant_a",
+      requestedBy: "u_manager",
+    });
+    expect(wrongResourceType.allowed).toBe(false);
+    expect(wrongResourceType.reason).toBe("self_approval_forbidden");
+
+    // Out-of-scope tenant (policy scoped to tenant_a cannot authorize self-approval in tenant_b) is denied.
+    const wrongTenantDecision = await evaluator.evaluate({
+      tenantContext: { ...approverCtx, tenantId: "tenant_b" },
+      action: "workflow.approve",
+      resourceType: "workflow",
+      resourceTenantId: "tenant_b",
+      requestedBy: "u_manager",
+    });
+    expect(wrongTenantDecision.allowed).toBe(false);
+    expect(wrongTenantDecision.reason).toBe("self_approval_forbidden");
+
+    // Mutated caller actorList cannot bypass policy.
+    const attackerDecision = await evaluator.evaluate({
+      tenantContext: { ...approverCtx, actorId: "u_attacker" },
+      action: "workflow.approve",
+      resourceType: "workflow",
+      resourceTenantId: "tenant_a",
+      requestedBy: "u_attacker",
+    });
+    expect(attackerDecision.allowed).toBe(false);
+    expect(attackerDecision.reason).toBe("self_approval_forbidden");
+
+    // Invalid empty tenantId on exceptional policy rejected at initialization.
+    expect(
+      () =>
+        new ContextualPolicyEvaluator({
+          exceptionalSelfApprovalPolicies: [
+            {
+              id: "exc_invalid",
+              tenantId: "   ",
+              action: "workflow.approve",
+              authorizedActorIds: ["u_manager"],
+              reason: "Invalid",
+            },
+          ],
+        })
+    ).toThrow("invalid_exceptional_self_approval_policy");
   });
 
   it("enforces MFA assurance on privileged roles and explicit deny policy overrides", async () => {

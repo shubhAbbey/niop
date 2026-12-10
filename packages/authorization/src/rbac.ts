@@ -1,4 +1,7 @@
+import crypto from "node:crypto";
 import type {
+  AuditEvent,
+  AuditSinkPort,
   AuthorizationDecision,
   Identifier,
   PermissionDefinition,
@@ -13,6 +16,7 @@ import { deriveAssignRoleActorContext } from "./identity.js";
 import {
   readVerifiedAssignRoleActor,
   type AssignRoleActorContext,
+  type VerifiedAssignRoleActor,
 } from "./trusted-context.js";
 
 export { deriveAssignRoleActorContext, type AssignRoleActorContext };
@@ -37,6 +41,7 @@ export interface InMemoryRbacSeed {
   readonly rolePermissions?: readonly RolePermission[];
   readonly assignments?: readonly RoleAssignment[];
   readonly delegationRules?: readonly RoleDelegationRule[];
+  readonly auditSink?: AuditSinkPort;
 }
 
 const ALLOWED_ASSIGNMENT_SCOPES_BY_ROLE_SCOPE: Readonly<Record<RoleScope, readonly RoleAssignmentScopeType[]>> = {
@@ -50,6 +55,82 @@ export function isCompatibleRoleAssignmentScope(
   assignmentScopeType: RoleAssignmentScopeType
 ): boolean {
   return ALLOWED_ASSIGNMENT_SCOPES_BY_ROLE_SCOPE[roleScope].includes(assignmentScopeType);
+}
+
+function freezeAuditEvent(event: AuditEvent): AuditEvent {
+  const frozenMetadata = Object.freeze({ ...event.metadataAllowlist });
+  return Object.freeze({
+    id: event.id,
+    tenantId: event.tenantId,
+    actorId: event.actorId,
+    action: event.action,
+    resourceType: event.resourceType,
+    resourceId: event.resourceId,
+    outcome: event.outcome,
+    reasonCode: event.reasonCode,
+    correlationId: event.correlationId,
+    occurredAt: event.occurredAt,
+    metadataAllowlist: frozenMetadata,
+  });
+}
+
+/**
+ * Ephemeral in-memory AuditSinkPort implementation under ADR-008 Option A.
+ * Stores deep-frozen copies so callers cannot mutate captured audit history.
+ */
+export class InMemoryAuditSink implements AuditSinkPort {
+  private readonly events: AuditEvent[] = [];
+
+  async record(event: AuditEvent): Promise<void> {
+    this.events.push(freezeAuditEvent(event));
+  }
+
+  getEvents(): readonly AuditEvent[] {
+    return Object.freeze(this.events.map((event) => freezeAuditEvent(event)));
+  }
+}
+
+function pickAssignmentFields(assignment: RoleAssignment): RoleAssignment {
+  return {
+    id: assignment.id,
+    userId: assignment.userId,
+    roleId: assignment.roleId,
+    scopeType: assignment.scopeType,
+    assignedBy: assignment.assignedBy,
+    assignedAt: assignment.assignedAt,
+    ...(assignment.tenantId !== undefined ? { tenantId: assignment.tenantId } : {}),
+    ...(assignment.scopeId !== undefined ? { scopeId: assignment.scopeId } : {}),
+    ...(assignment.expiresAt !== undefined ? { expiresAt: assignment.expiresAt } : {}),
+    ...(assignment.revokedAt !== undefined ? { revokedAt: assignment.revokedAt } : {}),
+  };
+}
+
+function createRoleAssignmentAuditEvent(
+  assignment: RoleAssignment,
+  verifiedActor: VerifiedAssignRoleActor,
+  nowMs: number
+): AuditEvent {
+  return freezeAuditEvent({
+    id: `aud_ra_${crypto.randomUUID()}`,
+    tenantId: assignment.tenantId ?? verifiedActor.tenantId,
+    actorId: verifiedActor.actorId,
+    action: ROLE_ASSIGN_PERMISSION_ID,
+    resourceType: "role_assignment",
+    resourceId: assignment.id,
+    outcome: "succeeded",
+    reasonCode: "role_assigned",
+    correlationId: verifiedActor.correlationId,
+    occurredAt: new Date(nowMs).toISOString(),
+    metadataAllowlist: {
+      assignmentId: assignment.id,
+      targetUserId: assignment.userId,
+      assignedRoleId: assignment.roleId,
+      scopeType: assignment.scopeType,
+      ...(assignment.tenantId !== undefined ? { assignmentTenantId: assignment.tenantId } : {}),
+      ...(assignment.scopeId !== undefined ? { scopeId: assignment.scopeId } : {}),
+      delegationActorTenantId: verifiedActor.tenantId,
+    },
+  });
 }
 
 function matchesAssignmentScope(assignment: RoleAssignment, input: PolicyEvaluationContext): boolean {
@@ -81,16 +162,30 @@ function matchesAssignmentScope(assignment: RoleAssignment, input: PolicyEvaluat
  * In-memory deny-by-default RBAC directory supporting registered permission
  * catalogs, strict role/assignment scope compatibility, resource-level
  * assignments, expiration, revocation, verified actor-context runtime
- * assignment, mandatory tenant isolation, and role delegation boundaries.
+ * assignment, mandatory tenant isolation, fail-closed platform delegation
+ * allowlists, and fail-closed audit recording.
  */
 export class InMemoryRbacDirectory implements RbacDirectoryPort {
   private readonly permissions = new Map<string, PermissionDefinition>();
   private readonly roles = new Map<Identifier, RoleDefinition>();
   private readonly rolePermissions: RolePermission[] = [];
   private readonly assignments = new Map<Identifier, RoleAssignment>();
+  private readonly pendingAssignmentIds = new Set<Identifier>();
   private readonly delegationRules = new Map<Identifier, Set<Identifier>>();
+  private readonly auditSink: AuditSinkPort;
+  private readonly defaultAuditSink?: InMemoryAuditSink;
 
   constructor(seed: InMemoryRbacSeed = {}) {
+    if (seed.auditSink !== undefined) {
+      if (typeof seed.auditSink !== "object" || seed.auditSink === null || typeof seed.auditSink.record !== "function") {
+        throw new Error("invalid_audit_sink");
+      }
+      this.auditSink = seed.auditSink;
+    } else {
+      this.defaultAuditSink = new InMemoryAuditSink();
+      this.auditSink = this.defaultAuditSink;
+    }
+
     for (const perm of seed.permissions ?? []) {
       this.registerPermission(perm);
     }
@@ -106,6 +201,13 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
     for (const assignment of seed.assignments ?? []) {
       this.assignBootstrapRole(assignment);
     }
+  }
+
+  getAuditEvents(): readonly AuditEvent[] {
+    if (!this.defaultAuditSink) {
+      return Object.freeze([]);
+    }
+    return this.defaultAuditSink.getEvents();
   }
 
   registerPermission(permission: PermissionDefinition): void {
@@ -142,16 +244,27 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
   }
 
   registerDelegationRule(rule: RoleDelegationRule): void {
+    if (!rule || typeof rule.delegatorRoleId !== "string" || !rule.delegatorRoleId.trim()) {
+      throw new Error("invalid_delegation_rule");
+    }
     if (!this.roles.has(rule.delegatorRoleId)) {
       throw new Error("unknown_role");
     }
+    if (!Array.isArray(rule.allowedTargetRoleIds) || rule.allowedTargetRoleIds.length === 0) {
+      throw new Error("invalid_delegation_rule");
+    }
+    const validatedTargets: Identifier[] = [];
     for (const targetRoleId of rule.allowedTargetRoleIds) {
+      if (typeof targetRoleId !== "string" || !targetRoleId.trim()) {
+        throw new Error("invalid_delegation_rule");
+      }
       if (!this.roles.has(targetRoleId)) {
         throw new Error("unknown_role");
       }
+      validatedTargets.push(targetRoleId);
     }
     const allowed = this.delegationRules.get(rule.delegatorRoleId) ?? new Set<Identifier>();
-    for (const targetRoleId of rule.allowedTargetRoleIds) {
+    for (const targetRoleId of validatedTargets) {
       allowed.add(targetRoleId);
     }
     this.delegationRules.set(rule.delegatorRoleId, allowed);
@@ -252,9 +365,16 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       if (!isVerifiedPlatformAdmin) {
         throw new Error("privilege_escalation_forbidden");
       }
+      const hasAnyAllowlist = platformDelegators.some((d) => {
+        const rule = this.delegationRules.get(d.roleId);
+        return rule !== undefined && rule.size > 0;
+      });
+      if (!hasAnyAllowlist) {
+        throw new Error("delegation_allowlist_required");
+      }
       const allowedByPlatform = platformDelegators.some((d) => {
         const rule = this.delegationRules.get(d.roleId);
-        return rule === undefined || rule.has(targetRole.id);
+        return rule !== undefined && rule.size > 0 && rule.has(targetRole.id);
       });
       if (!allowedByPlatform) {
         throw new Error("privilege_escalation_forbidden");
@@ -262,14 +382,21 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       return;
     }
 
-    // Verified platform admin may perform cross-tenant assignments if delegation rules allow.
+    // Verified platform admin requires an explicit non-empty target-role allowlist; missing/empty allowlist denies.
     if (isVerifiedPlatformAdmin) {
+      const hasAnyAllowlist = platformDelegators.some((d) => {
+        const rule = this.delegationRules.get(d.roleId);
+        return rule !== undefined && rule.size > 0;
+      });
       const allowedByPlatform = platformDelegators.some((d) => {
         const rule = this.delegationRules.get(d.roleId);
-        return rule === undefined || rule.has(targetRole.id);
+        return rule !== undefined && rule.size > 0 && rule.has(targetRole.id);
       });
       if (allowedByPlatform) {
         return;
+      }
+      if (actorTenantId !== assignment.tenantId) {
+        throw new Error(hasAnyAllowlist ? "privilege_escalation_forbidden" : "delegation_allowlist_required");
       }
     }
 
@@ -298,6 +425,9 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
     });
 
     if (eligibleTenantDelegators.length === 0) {
+      if (isVerifiedPlatformAdmin) {
+        throw new Error("delegation_allowlist_required");
+      }
       throw new Error("delegation_not_authorized");
     }
 
@@ -312,7 +442,7 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       if (!delegatorRole) return false;
       const rule = this.delegationRules.get(d.roleId);
       if (rule !== undefined) {
-        return rule.has(targetRole.id) && hasCoveringPermissions;
+        return rule.size > 0 && rule.has(targetRole.id) && hasCoveringPermissions;
       }
       if (targetRole.isSystem && !delegatorRole.isSystem) {
         return false;
@@ -325,25 +455,30 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
     }
   }
 
-  private validateAndStoreAssignment(
+  private validateAssignmentInternal(
     assignment: RoleAssignment,
     actorContext: AssignRoleActorContext | undefined,
     isBootstrap: boolean,
     nowMs: number
-  ): void {
+  ): { normalizedAssignment: RoleAssignment; verifiedActor?: VerifiedAssignRoleActor } {
+    const normalized = pickAssignmentFields(assignment);
     if (
-      !assignment.id.trim() ||
-      !assignment.userId.trim() ||
-      !assignment.roleId.trim() ||
-      !assignment.assignedBy.trim()
+      typeof normalized.id !== "string" ||
+      !normalized.id.trim() ||
+      typeof normalized.userId !== "string" ||
+      !normalized.userId.trim() ||
+      typeof normalized.roleId !== "string" ||
+      !normalized.roleId.trim() ||
+      typeof normalized.assignedBy !== "string" ||
+      !normalized.assignedBy.trim()
     ) {
       throw new Error("invalid_role_assignment");
     }
-    if (this.assignments.has(assignment.id)) {
+    if (this.assignments.has(normalized.id) || this.pendingAssignmentIds.has(normalized.id)) {
       throw new Error("duplicate_role_assignment");
     }
 
-    const role = this.roles.get(assignment.roleId);
+    const role = this.roles.get(normalized.roleId);
     if (!role) {
       throw new Error("unknown_role");
     }
@@ -351,71 +486,99 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       throw new Error("deprecated_role");
     }
 
-    if (!isCompatibleRoleAssignmentScope(role.scope, assignment.scopeType)) {
+    if (!isCompatibleRoleAssignmentScope(role.scope, normalized.scopeType)) {
       throw new Error("invalid_role_scope");
     }
 
-    if (assignment.scopeType === "platform") {
-      if (assignment.tenantId !== undefined || assignment.scopeId !== undefined) {
+    if (normalized.scopeType === "platform") {
+      if (normalized.tenantId !== undefined || normalized.scopeId !== undefined) {
         throw new Error("invalid_role_scope");
       }
     } else {
-      if (!assignment.tenantId || !assignment.tenantId.trim()) {
+      if (!normalized.tenantId || !normalized.tenantId.trim()) {
         throw new Error("tenant_scope_required");
       }
-      if (role.tenantId && role.tenantId !== assignment.tenantId) {
+      if (role.tenantId && role.tenantId !== normalized.tenantId) {
         throw new Error("tenant_scope_mismatch");
       }
-      if (assignment.scopeType === "tenant" && assignment.scopeId !== undefined) {
+      if (normalized.scopeType === "tenant" && normalized.scopeId !== undefined) {
         throw new Error("invalid_role_scope");
       }
-      if ((assignment.scopeType === "module" || assignment.scopeType === "resource") && !assignment.scopeId?.trim()) {
+      if ((normalized.scopeType === "module" || normalized.scopeType === "resource") && !normalized.scopeId?.trim()) {
         throw new Error("scope_id_required");
       }
     }
 
-    if (!isBootstrap) {
-      const verifiedActor = readVerifiedAssignRoleActor(actorContext);
-      if (!verifiedActor || typeof verifiedActor.actorId !== "string" || !verifiedActor.actorId.trim()) {
-        throw new Error("trusted_actor_context_required");
-      }
-      if (typeof verifiedActor.tenantId !== "string" || !verifiedActor.tenantId.trim()) {
-        throw new Error("tenant_scope_required");
-      }
-      if (verifiedActor.actorId !== assignment.assignedBy) {
-        throw new Error("assigner_actor_mismatch");
-      }
-      if (assignment.userId === verifiedActor.actorId) {
-        throw new Error("self_role_escalation_forbidden");
-      }
-
-      this.assertActorDelegationAuthorized(
-        verifiedActor.actorId,
-        verifiedActor.tenantId,
-        assignment,
-        role,
-        nowMs
-      );
+    if (isBootstrap) {
+      return { normalizedAssignment: normalized };
     }
 
-    this.assignments.set(assignment.id, structuredClone(assignment));
+    const verifiedActor = readVerifiedAssignRoleActor(actorContext);
+    if (!verifiedActor || typeof verifiedActor.actorId !== "string" || !verifiedActor.actorId.trim()) {
+      throw new Error("trusted_actor_context_required");
+    }
+    if (typeof verifiedActor.tenantId !== "string" || !verifiedActor.tenantId.trim()) {
+      throw new Error("tenant_scope_required");
+    }
+    if (verifiedActor.actorId !== normalized.assignedBy) {
+      throw new Error("assigner_actor_mismatch");
+    }
+    if (normalized.userId === verifiedActor.actorId) {
+      throw new Error("self_role_escalation_forbidden");
+    }
+
+    this.assertActorDelegationAuthorized(
+      verifiedActor.actorId,
+      verifiedActor.tenantId,
+      normalized,
+      role,
+      nowMs
+    );
+
+    return { normalizedAssignment: normalized, verifiedActor };
   }
 
   private assignBootstrapRole(assignment: RoleAssignment): void {
-    this.validateAndStoreAssignment(assignment, undefined, true, Date.now());
+    const { normalizedAssignment } = this.validateAssignmentInternal(assignment, undefined, true, Date.now());
+    this.assignments.set(normalizedAssignment.id, structuredClone(normalizedAssignment));
   }
 
   /**
    * Runtime role assignment strictly requires a sealed AssignRoleActorContext
    * derived from a verified authentication result, mandatory tenant context,
-   * and verified role delegation authorization in the directory.
+   * verified role delegation authorization (fail-closed allowlists for platform
+   * delegation), and synchronous fail-closed AuditSinkPort recording before commit.
    */
-  assignRole(
+  async assignRole(
     assignment: RoleAssignment,
     actorContext: AssignRoleActorContext,
     nowMs: number = Date.now()
-  ): void {
-    this.validateAndStoreAssignment(assignment, actorContext, false, nowMs);
+  ): Promise<void> {
+    const { normalizedAssignment, verifiedActor } = this.validateAssignmentInternal(
+      assignment,
+      actorContext,
+      false,
+      nowMs
+    );
+    if (!verifiedActor) {
+      throw new Error("trusted_actor_context_required");
+    }
+
+    this.pendingAssignmentIds.add(normalizedAssignment.id);
+    try {
+      const auditEvent = createRoleAssignmentAuditEvent(normalizedAssignment, verifiedActor, nowMs);
+      try {
+        await this.auditSink.record(auditEvent);
+      } catch (err) {
+        throw new Error("audit_record_failed", { cause: err });
+      }
+      if (this.assignments.has(normalizedAssignment.id)) {
+        throw new Error("duplicate_role_assignment");
+      }
+      this.assignments.set(normalizedAssignment.id, structuredClone(normalizedAssignment));
+    } finally {
+      this.pendingAssignmentIds.delete(normalizedAssignment.id);
+    }
   }
 
   revokeRoleAssignment(

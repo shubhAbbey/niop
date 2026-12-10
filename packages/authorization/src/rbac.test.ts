@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import type { Principal, RoleAssignment, TenantContext } from "@niop/core-contracts";
+import type { AuditEvent, AuditSinkPort, Principal, RoleAssignment, TenantContext } from "@niop/core-contracts";
 import {
   IdentityAuthenticationPipeline,
   InMemoryChannelInstallationBinding,
@@ -13,6 +13,8 @@ import {
   deriveAssignRoleActorContext,
   InMemoryRbacDirectory,
   type AssignRoleActorContext,
+  type InMemoryRbacSeed,
+  type RoleDelegationRule,
 } from "./rbac.js";
 import { readVerifiedAssignRoleActor } from "./trusted-context.js";
 
@@ -53,6 +55,12 @@ const TEST_ACTORS: Readonly<Record<string, TestActorSpec>> = {
     tenantId: "tenant_a",
     installationRef: "inst_a",
     token: "tok-mod-a-admin",
+  },
+  u_res_delegator: {
+    actorId: "u_res_delegator",
+    tenantId: "tenant_a",
+    installationRef: "inst_a",
+    token: "tok-res-delegator",
   },
   u_super: {
     actorId: "u_super",
@@ -143,7 +151,7 @@ async function authenticateTestActor(actorKey: keyof typeof TEST_ACTORS): Promis
   };
 }
 
-describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope & delegation security", () => {
+describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope, delegation & audit security", () => {
   const ctxA: TenantContext = {
     tenantId: "tenant_a",
     actorId: "u_alice",
@@ -152,7 +160,13 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     correlationId: "corr-1",
   };
 
-  function makeDirectory() {
+  function makeDirectory(options: {
+    delegationRules?: readonly RoleDelegationRule[];
+    auditSink?: AuditSinkPort;
+    extraRoles?: InMemoryRbacSeed["roles"];
+    extraRolePermissions?: InMemoryRbacSeed["rolePermissions"];
+    extraAssignments?: InMemoryRbacSeed["assignments"];
+  } = {}) {
     return new InMemoryRbacDirectory({
       permissions: [
         { id: "role.assign", resource: "role", action: "assign", description: "Assign roles within scope" },
@@ -193,6 +207,14 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
           scope: "tenant",
           name: "Sub Delegator",
           description: "Limited non-admin role delegator",
+          isSystem: false,
+          status: "active",
+        },
+        {
+          id: "role_res_delegator",
+          scope: "tenant",
+          name: "Resource Delegator",
+          description: "Resource-scoped delegator",
           isSystem: false,
           status: "active",
         },
@@ -244,13 +266,16 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
           isSystem: false,
           status: "deprecated",
         },
+        ...(options.extraRoles ?? []),
       ],
       rolePermissions: [
         { roleId: "role_reader", permissionId: "documents.read", resourceTypeScope: "document" },
         { roleId: "role_doc_viewer", permissionId: "documents.read", resourceTypeScope: "document" },
         { roleId: "role_doc_exporter", permissionId: "documents.export" },
         { roleId: "role_sub_delegator", permissionId: "role.assign" },
-        { roleId: "role_sub_delegator", permissionId: "documents.read" },
+        { roleId: "role_sub_delegator", permissionId: "documents.read", resourceTypeScope: "document" },
+        { roleId: "role_res_delegator", permissionId: "role.assign" },
+        { roleId: "role_res_delegator", permissionId: "documents.read", resourceTypeScope: "document" },
         { roleId: "role_tenant_admin", permissionId: "role.assign" },
         { roleId: "role_tenant_admin", permissionId: "documents.read" },
         { roleId: "role_tenant_admin", permissionId: "documents.export" },
@@ -264,6 +289,7 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         { roleId: "role_platform_admin", permissionId: "role.assign" },
         { roleId: "role_platform_admin", permissionId: "platform.tenant.provision" },
         { roleId: "role_platform_support", permissionId: "platform.tenant.provision" },
+        ...(options.extraRolePermissions ?? []),
       ],
       assignments: [
         {
@@ -290,6 +316,16 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
           userId: "u_sub_delegator",
           roleId: "role_sub_delegator",
           scopeType: "tenant",
+          assignedBy: "u_admin",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        {
+          id: "ra_res_delegator",
+          tenantId: "tenant_a",
+          userId: "u_res_delegator",
+          roleId: "role_res_delegator",
+          scopeType: "resource",
+          scopeId: "doc_1",
           assignedBy: "u_admin",
           assignedAt: "2026-12-01T00:00:00Z",
         },
@@ -357,7 +393,10 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
           assignedBy: "u_admin_b",
           assignedAt: "2026-12-01T00:00:00Z",
         },
+        ...(options.extraAssignments ?? []),
       ],
+      delegationRules: options.delegationRules,
+      auditSink: options.auditSink,
     });
   }
 
@@ -385,7 +424,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
   it("enforces cross-tenant, cross-module, resource-scope, and resource-type-scope isolation", async () => {
     const dir = makeDirectory();
 
-    // Cross-tenant resource access denied.
     const crossTenant = await dir.evaluateRbac({
       tenantContext: ctxA,
       action: "documents.read",
@@ -395,7 +433,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     expect(crossTenant.allowed).toBe(false);
     expect(crossTenant.reason).toBe("tenant_scope_mismatch");
 
-    // Tenant B role assignment does not leak when acting in Tenant A.
     const tenantBOnlyUser = makeDirectory();
     tenantBOnlyUser.revokeRoleAssignment("tenant_a", "ra_alice_reader");
     const leakedFromB = await tenantBOnlyUser.evaluateRbac({
@@ -407,7 +444,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     expect(leakedFromB.allowed).toBe(false);
     expect(leakedFromB.reason).toBe("missing_permission");
 
-    // Invalid / mismatched / missing resourceType against resourceTypeScope denied.
     const matchingResourceType = await dir.evaluateRbac({
       tenantContext: ctxA,
       action: "documents.read",
@@ -437,7 +473,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
       dir.grantRolePermission({ roleId: "role_reader", permissionId: "documents.export", resourceTypeScope: "   " })
     ).toThrow("invalid_resource_type_scope");
 
-    // Resource scope isolation.
     const allowedResource = await dir.evaluateRbac({
       tenantContext: ctxA,
       action: "documents.export",
@@ -457,7 +492,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     expect(wrongResource.allowed).toBe(false);
     expect(wrongResource.reason).toBe("missing_permission");
 
-    // Cross-module access denied.
     const allowedModule = await dir.evaluateRbac({
       tenantContext: ctxA,
       action: "module.configure",
@@ -489,7 +523,7 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     const dir = makeDirectory();
     const { actorContext: adminActorA } = await authenticateTestActor("u_admin");
 
-    dir.assignRole(
+    await dir.assignRole(
       {
         id: "ra_expiring",
         tenantId: "tenant_a",
@@ -539,11 +573,187 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     expect(afterRevoke.allowed).toBe(false);
   });
 
-  it("enforces sealed actor-context boundary and rejects forged platform-admin or missing tenant contexts", async () => {
+  it("enforces fail-closed platform delegation allowlists while preserving all security constraints", async () => {
+    const { actorContext: platformActor } = await authenticateTestActor("u_super");
+    const { actorContext: adminActorA } = await authenticateTestActor("u_admin");
+
+    // Test 3: Platform administrator + missing allowlist -> DENIED (cross-tenant and platform scope).
+    const noAllowlistDir = makeDirectory();
+    await expect(
+      noAllowlistDir.assignRole(
+        {
+          id: "ra_plat_missing_allowlist_tenant",
+          tenantId: "tenant_b",
+          userId: "u_bob",
+          roleId: "role_tenant_admin",
+          scopeType: "tenant",
+          assignedBy: "u_super",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        platformActor
+      )
+    ).rejects.toThrow("delegation_allowlist_required");
+
+    await expect(
+      noAllowlistDir.assignRole(
+        {
+          id: "ra_plat_missing_allowlist_plat",
+          userId: "u_bob",
+          roleId: "role_platform_support",
+          scopeType: "platform",
+          assignedBy: "u_super",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        platformActor
+      )
+    ).rejects.toThrow("delegation_allowlist_required");
+    expect(noAllowlistDir.getActiveRoleIds("tenant_b", "u_bob")).toEqual([]);
+    expect(noAllowlistDir.getAuditEvents()).toHaveLength(0);
+
+    // Test 4: Platform administrator + invalid allowlist configuration -> DENIED.
+    for (const badTargets of [[], ["   "], undefined as unknown as string[]] as const) {
+      expect(() =>
+        makeDirectory({
+          delegationRules: [
+            {
+              delegatorRoleId: "role_platform_admin",
+              allowedTargetRoleIds: badTargets,
+            },
+          ],
+        })
+      ).toThrow("invalid_delegation_rule");
+      expect(() =>
+        noAllowlistDir.registerDelegationRule({
+          delegatorRoleId: "role_platform_admin",
+          allowedTargetRoleIds: badTargets,
+        })
+      ).toThrow("invalid_delegation_rule");
+    }
+    expect(() =>
+      noAllowlistDir.registerDelegationRule({
+        delegatorRoleId: "role_platform_admin",
+        allowedTargetRoleIds: ["role_does_not_exist"],
+      })
+    ).toThrow("unknown_role");
+
+    // Test 1 & 2: Explicit allowlist permits listed target roles and denies unlisted target roles.
+    const allowlistedDir = makeDirectory({
+      extraRoles: [
+        {
+          id: "role_bound_to_a",
+          scope: "tenant",
+          tenantId: "tenant_a",
+          name: "Tenant A Only Role",
+          description: "Bound to tenant_a",
+          isSystem: false,
+          status: "active",
+        },
+      ],
+      delegationRules: [
+        {
+          delegatorRoleId: "role_platform_admin",
+          allowedTargetRoleIds: ["role_tenant_admin", "role_platform_support", "role_bound_to_a"],
+        },
+      ],
+    });
+
+    // Test 1: Explicitly allowlisted cross-tenant and platform role -> PERMITTED.
+    await allowlistedDir.assignRole(
+      {
+        id: "ra_plat_allowed_tenant",
+        tenantId: "tenant_b",
+        userId: "u_bob",
+        roleId: "role_tenant_admin",
+        scopeType: "tenant",
+        assignedBy: "u_super",
+        assignedAt: "2026-12-01T00:00:00Z",
+      },
+      platformActor,
+      Date.parse("2026-12-09T12:00:00Z")
+    );
+    expect(allowlistedDir.getActiveRoleIds("tenant_b", "u_bob")).toContain("role_tenant_admin");
+
+    await allowlistedDir.assignRole(
+      {
+        id: "ra_plat_allowed_platform",
+        userId: "u_bob",
+        roleId: "role_platform_support",
+        scopeType: "platform",
+        assignedBy: "u_super",
+        assignedAt: "2026-12-01T00:00:00Z",
+      },
+      platformActor,
+      Date.parse("2026-12-09T12:01:00Z")
+    );
+    expect(allowlistedDir.getActiveRoleIds("tenant_a", "u_bob")).toContain("role_platform_support");
+
+    // Test 2: Target role absent from platform allowlist -> DENIED.
+    await expect(
+      allowlistedDir.assignRole(
+        {
+          id: "ra_plat_not_in_allowlist",
+          tenantId: "tenant_b",
+          userId: "u_bob",
+          roleId: "role_reader",
+          scopeType: "tenant",
+          assignedBy: "u_super",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        platformActor
+      )
+    ).rejects.toThrow("privilege_escalation_forbidden");
+
+    // Platform admin cannot bypass role tenant binding, self-assignment, or assigner checks.
+    await expect(
+      allowlistedDir.assignRole(
+        {
+          id: "ra_plat_bypass_role_tenant",
+          tenantId: "tenant_b",
+          userId: "u_bob",
+          roleId: "role_bound_to_a",
+          scopeType: "tenant",
+          assignedBy: "u_super",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        platformActor
+      )
+    ).rejects.toThrow("tenant_scope_mismatch");
+
+    await expect(
+      allowlistedDir.assignRole(
+        {
+          id: "ra_plat_self",
+          userId: "u_super",
+          roleId: "role_platform_support",
+          scopeType: "platform",
+          assignedBy: "u_super",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        platformActor
+      )
+    ).rejects.toThrow("self_role_escalation_forbidden");
+
+    // Test 5: Tenant admin cannot assign platform-scoped roles even when in same directory.
+    await expect(
+      allowlistedDir.assignRole(
+        {
+          id: "ra_tenant_admin_plat_attempt",
+          userId: "u_bob",
+          roleId: "role_platform_support",
+          scopeType: "platform",
+          assignedBy: "u_admin",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        adminActorA
+      )
+    ).rejects.toThrow("privilege_escalation_forbidden");
+  });
+
+  it("enforces sealed actor-context boundary and rejects forged, mismatched, or missing tenant contexts", async () => {
     const dir = makeDirectory();
     const { actorContext: adminActorA } = await authenticateTestActor("u_admin");
     const { actorContext: adminActorB } = await authenticateTestActor("u_admin_b");
-    const { actorContext: platformActor } = await authenticateTestActor("u_super");
+    const { actorContext: aliceActor } = await authenticateTestActor("u_alice");
 
     const validAssignment: RoleAssignment = {
       id: "ra_runtime_1",
@@ -555,19 +765,17 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
       assignedAt: "2026-12-01T00:00:00Z",
     };
 
-    // Missing or plain caller-supplied objects are rejected at runtime.
-    expect(() =>
+    // Test 6: Missing, plain, cloned, proxied, or unverified actor context rejected.
+    await expect(
       dir.assignRole(validAssignment, undefined as unknown as AssignRoleActorContext)
-    ).toThrow("trusted_actor_context_required");
-    expect(() =>
+    ).rejects.toThrow("trusted_actor_context_required");
+    await expect(
       dir.assignRole(validAssignment, { actorId: "u_admin", tenantId: "tenant_a" })
-    ).toThrow("trusted_actor_context_required");
-    expect(() =>
+    ).rejects.toThrow("trusted_actor_context_required");
+    await expect(
       dir.assignRole(validAssignment, { actorId: "u_admin", tenantId: "   " })
-    ).toThrow("trusted_actor_context_required");
-
-    // Plain caller object claiming isPlatformAdmin: true is never trusted.
-    expect(() =>
+    ).rejects.toThrow("trusted_actor_context_required");
+    await expect(
       dir.assignRole(
         {
           id: "ra_forged_plat",
@@ -579,28 +787,19 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         { actorId: "u_super", tenantId: "org_platform", isPlatformAdmin: true } as unknown as AssignRoleActorContext
       )
-    ).toThrow("trusted_actor_context_required");
+    ).rejects.toThrow("trusted_actor_context_required");
 
-    // Cloned/proxied verified actor context claiming isPlatformAdmin: true is rejected.
     const clonedWithPlatformAdmin = {
       ...adminActorA,
       isPlatformAdmin: true,
     } as unknown as AssignRoleActorContext;
-    expect(() =>
-      dir.assignRole(
-        {
-          id: "ra_cloned_plat",
-          userId: "u_bob",
-          roleId: "role_platform_admin",
-          scopeType: "platform",
-          assignedBy: "u_admin",
-          assignedAt: "2026-12-01T00:00:00Z",
-        },
-        clonedWithPlatformAdmin
-      )
-    ).toThrow("trusted_actor_context_required");
+    await expect(
+      dir.assignRole(validAssignment, clonedWithPlatformAdmin)
+    ).rejects.toThrow("trusted_actor_context_required");
 
-    // Forged unverified IdentityAuthenticationResult passed to deriveAssignRoleActorContext is rejected.
+    const proxiedActor = new Proxy(adminActorA, {});
+    await expect(dir.assignRole(validAssignment, proxiedActor)).rejects.toThrow("trusted_actor_context_required");
+
     expect(() =>
       deriveAssignRoleActorContext({
         authenticated: true,
@@ -631,11 +830,11 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
       })
     ).toThrow("untrusted_authentication_context");
 
-    // Assigner mismatch and cross-tenant non-platform assignment rejected.
-    expect(() =>
-      dir.assignRole(validAssignment, adminActorB)
-    ).toThrow("assigner_actor_mismatch");
-    expect(() =>
+    // Test 7: Actor ID mismatch -> DENIED.
+    await expect(dir.assignRole(validAssignment, adminActorB)).rejects.toThrow("assigner_actor_mismatch");
+
+    // Test 8: Cross-tenant assignment outside permitted scope -> DENIED.
+    await expect(
       dir.assignRole(
         {
           ...validAssignment,
@@ -644,11 +843,10 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         adminActorB
       )
-    ).toThrow("tenant_scope_mismatch");
+    ).rejects.toThrow("tenant_scope_mismatch");
 
     // Self-role-escalation blocked.
-    const { actorContext: aliceActor } = await authenticateTestActor("u_alice");
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_self",
@@ -661,43 +859,13 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         aliceActor
       )
-    ).toThrow("self_role_escalation_forbidden");
-
-    // Authenticated tenant admin cannot assign platform roles.
-    expect(() =>
-      dir.assignRole(
-        {
-          id: "ra_plat_esc",
-          userId: "u_bob",
-          roleId: "role_platform_admin",
-          scopeType: "platform",
-          assignedBy: "u_admin",
-          assignedAt: "2026-12-01T00:00:00Z",
-        },
-        adminActorA
-      )
-    ).toThrow("privilege_escalation_forbidden");
-
-    // Genuinely verified platform admin CAN perform cross-tenant and platform role assignments.
-    dir.assignRole(
-      {
-        id: "ra_plat_cross_tenant_ok",
-        tenantId: "tenant_b",
-        userId: "u_bob",
-        roleId: "role_tenant_admin",
-        scopeType: "tenant",
-        assignedBy: "u_super",
-        assignedAt: "2026-12-01T00:00:00Z",
-      },
-      platformActor
-    );
-    expect(dir.getActiveRoleIds("tenant_b", "u_bob")).toContain("role_tenant_admin");
+    ).rejects.toThrow("self_role_escalation_forbidden");
 
     // Deprecated role and unregistered permission rejected.
     expect(() =>
       dir.grantRolePermission({ roleId: "role_reader", permissionId: "unregistered.perm" })
     ).toThrow("unknown_permission");
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_dep",
@@ -710,7 +878,7 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         adminActorA
       )
-    ).toThrow("deprecated_role");
+    ).rejects.toThrow("deprecated_role");
   });
 
   it("rejects missing, empty, and whitespace-only tenant IDs across authentication and delegation", async () => {
@@ -780,16 +948,31 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     }
   });
 
-  it("enforces role delegation authorization and prevents tenant-admin and scope escalation", async () => {
-    const dir = makeDirectory();
+  it("enforces role delegation boundaries, resource-scope ceiling, and system-role protection", async () => {
+    const dir = makeDirectory({
+      extraRoles: [
+        {
+          id: "role_unscoped_viewer",
+          scope: "tenant",
+          name: "Unscoped Doc Viewer",
+          description: "Has unscoped documents.read beyond sub-delegator ceiling",
+          isSystem: false,
+          status: "active",
+        },
+      ],
+      extraRolePermissions: [
+        { roleId: "role_unscoped_viewer", permissionId: "documents.read" },
+      ],
+    });
     const { actorContext: aliceActor } = await authenticateTestActor("u_alice");
     const { actorContext: subDelegatorActor } = await authenticateTestActor("u_sub_delegator");
     const { actorContext: modAAdminActor } = await authenticateTestActor("u_mod_a_admin");
+    const { actorContext: resDelegatorActor } = await authenticateTestActor("u_res_delegator");
     const { actorContext: supportActor } = await authenticateTestActor("u_support");
     const { actorContext: adminActorA } = await authenticateTestActor("u_admin");
 
-    // 1. Ordinary tenant user without role.assign cannot assign even basic tenant roles to another user.
-    expect(() =>
+    // Ordinary tenant user without role.assign cannot assign roles.
+    await expect(
       dir.assignRole(
         {
           id: "ra_unauth_tenant_1",
@@ -802,26 +985,10 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         aliceActor
       )
-    ).toThrow("delegation_not_authorized");
+    ).rejects.toThrow("delegation_not_authorized");
 
-    // 2. Ordinary tenant user cannot assign privileged tenant-admin role.
-    expect(() =>
-      dir.assignRole(
-        {
-          id: "ra_unauth_tenant_admin",
-          tenantId: "tenant_a",
-          userId: "u_bob",
-          roleId: "role_tenant_admin",
-          scopeType: "tenant",
-          assignedBy: "u_alice",
-          assignedAt: "2026-12-01T00:00:00Z",
-        },
-        aliceActor
-      )
-    ).toThrow("delegation_not_authorized");
-
-    // 3. Limited delegator can delegate non-system roles within their own permissions...
-    dir.assignRole(
+    // Limited delegator can delegate non-system roles within their permission ceiling...
+    await dir.assignRole(
       {
         id: "ra_delegated_viewer",
         tenantId: "tenant_a",
@@ -835,8 +1002,24 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     );
     expect(dir.getActiveRoleIds("tenant_a", "u_bob")).toContain("role_doc_viewer");
 
-    // ...but cannot escalate to Tenant Admin or grant roles with permissions they do not hold.
-    expect(() =>
+    // Test 10: Unauthorized system-role delegation (even with matching permissions) -> DENIED.
+    await expect(
+      dir.assignRole(
+        {
+          id: "ra_sub_esc_system_reader",
+          tenantId: "tenant_a",
+          userId: "u_bob",
+          roleId: "role_reader",
+          scopeType: "tenant",
+          assignedBy: "u_sub_delegator",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        subDelegatorActor
+      )
+    ).rejects.toThrow("privilege_escalation_forbidden");
+
+    // Tenant-admin & higher-permission escalation -> DENIED.
+    await expect(
       dir.assignRole(
         {
           id: "ra_sub_esc_admin",
@@ -849,26 +1032,58 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         subDelegatorActor
       )
-    ).toThrow("privilege_escalation_forbidden");
+    ).rejects.toThrow("privilege_escalation_forbidden");
 
-    expect(() =>
+    // Resource-type-scope ceiling escalation (unscoped permission > document-scoped permission) -> DENIED.
+    await expect(
       dir.assignRole(
         {
-          id: "ra_sub_esc_exporter",
+          id: "ra_sub_esc_unscoped",
           tenantId: "tenant_a",
           userId: "u_bob",
-          roleId: "role_doc_exporter",
-          scopeType: "resource",
-          scopeId: "doc_1",
+          roleId: "role_unscoped_viewer",
+          scopeType: "tenant",
           assignedBy: "u_sub_delegator",
           assignedAt: "2026-12-01T00:00:00Z",
         },
         subDelegatorActor
       )
-    ).toThrow("privilege_escalation_forbidden");
+    ).rejects.toThrow("privilege_escalation_forbidden");
 
-    // 4. Module admin can delegate module viewer on their assigned module (mod_a), not on mod_b or tenant scope.
-    dir.assignRole(
+    // Test 9: Resource-scope escalation (resource delegator cannot grant tenant-wide or other resource role).
+    await expect(
+      dir.assignRole(
+        {
+          id: "ra_res_esc_tenant",
+          tenantId: "tenant_a",
+          userId: "u_bob",
+          roleId: "role_doc_viewer",
+          scopeType: "tenant",
+          assignedBy: "u_res_delegator",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        resDelegatorActor
+      )
+    ).rejects.toThrow("delegation_not_authorized");
+
+    await expect(
+      dir.assignRole(
+        {
+          id: "ra_res_esc_other_doc",
+          tenantId: "tenant_a",
+          userId: "u_bob",
+          roleId: "role_doc_viewer",
+          scopeType: "resource",
+          scopeId: "doc_2",
+          assignedBy: "u_res_delegator",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+        resDelegatorActor
+      )
+    ).rejects.toThrow("delegation_not_authorized");
+
+    // Module admin boundary.
+    await dir.assignRole(
       {
         id: "ra_mod_a_viewer_ok",
         tenantId: "tenant_a",
@@ -881,7 +1096,7 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
       },
       modAAdminActor
     );
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_mod_b_esc",
@@ -895,10 +1110,10 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         modAAdminActor
       )
-    ).toThrow("delegation_not_authorized");
+    ).rejects.toThrow("delegation_not_authorized");
 
-    // 5. Platform support operator without role.assign cannot assign platform or cross-tenant roles.
-    expect(() =>
+    // Platform support operator without role.assign cannot assign platform or cross-tenant roles.
+    await expect(
       dir.assignRole(
         {
           id: "ra_support_esc_plat",
@@ -910,8 +1125,8 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         supportActor
       )
-    ).toThrow("privilege_escalation_forbidden");
-    expect(() =>
+    ).rejects.toThrow("privilege_escalation_forbidden");
+    await expect(
       dir.assignRole(
         {
           id: "ra_support_esc_tenant",
@@ -924,40 +1139,11 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         supportActor
       )
-    ).toThrow("tenant_scope_mismatch");
+    ).rejects.toThrow("tenant_scope_mismatch");
 
-    // 6. Explicit delegationRules boundary prevents delegating non-listed roles even within same permissions.
-    dir.registerRole({
-      id: "role_other_viewer",
-      scope: "tenant",
-      name: "Other Viewer",
-      description: "Another viewer role",
-      isSystem: false,
-      status: "active",
-    });
-    dir.grantRolePermission({ roleId: "role_other_viewer", permissionId: "documents.read", resourceTypeScope: "document" });
-    dir.registerDelegationRule({
-      delegatorRoleId: "role_sub_delegator",
-      allowedTargetRoleIds: ["role_doc_viewer"],
-    });
-    expect(() =>
-      dir.assignRole(
-        {
-          id: "ra_outside_delegation_rule",
-          tenantId: "tenant_a",
-          userId: "u_bob",
-          roleId: "role_other_viewer",
-          scopeType: "tenant",
-          assignedBy: "u_sub_delegator",
-          assignedAt: "2026-12-01T00:00:00Z",
-        },
-        subDelegatorActor
-      )
-    ).toThrow("privilege_escalation_forbidden");
-
-    // 7. Revoked delegator assignment loses delegation authority immediately.
+    // Revoked delegator loses delegation authority immediately.
     dir.revokeRoleAssignment("tenant_a", "ra_admin_a");
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_revoked_admin_assign",
@@ -970,17 +1156,145 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         adminActorA
       )
-    ).toThrow("delegation_not_authorized");
+    ).rejects.toThrow("delegation_not_authorized");
+  });
+
+  it("enforces audit recording for role assignments, prevents silent success on audit failure, and redacts secrets", async () => {
+    // Test 11 & 13: Successful assignment emits immutable AuditEvent with required fields and zero secrets.
+    const capturedEvents: AuditEvent[] = [];
+    const spyingSink: AuditSinkPort = {
+      async record(event) {
+        capturedEvents.push(event);
+      },
+    };
+    const { actorContext: adminActorA } = await authenticateTestActor("u_admin");
+    const defaultAuditDir = makeDirectory();
+    const eventTimeMs = Date.parse("2026-12-10T04:00:00.000Z");
+
+    await defaultAuditDir.assignRole(
+      {
+        id: "ra_audited_1",
+        tenantId: "tenant_a",
+        userId: "u_bob",
+        roleId: "role_doc_exporter",
+        scopeType: "resource",
+        scopeId: "doc_42",
+        assignedBy: "u_admin",
+        assignedAt: "2026-12-10T04:00:00.000Z",
+        // Inject extra sensitive-looking properties to prove they are stripped before storage/audit.
+        ...({
+          token: "tok-admin-a",
+          secret: "super-secret-value",
+          authorization: "Bearer tok-admin-a",
+        } as Record<string, unknown>),
+      } as RoleAssignment,
+      adminActorA,
+      eventTimeMs
+    );
+
+    const storedAuditEvents = defaultAuditDir.getAuditEvents();
+    expect(storedAuditEvents).toHaveLength(1);
+    const audit = storedAuditEvents[0]!;
+    expect(audit.actorId).toBe("u_admin");
+    expect(audit.tenantId).toBe("tenant_a");
+    expect(audit.action).toBe("role.assign");
+    expect(audit.resourceType).toBe("role_assignment");
+    expect(audit.resourceId).toBe("ra_audited_1");
+    expect(audit.outcome).toBe("succeeded");
+    expect(audit.reasonCode).toBe("role_assigned");
+    expect(audit.correlationId).toBe("corr-u_admin");
+    expect(audit.occurredAt).toBe("2026-12-10T04:00:00.000Z");
+    expect(audit.metadataAllowlist).toEqual({
+      assignmentId: "ra_audited_1",
+      targetUserId: "u_bob",
+      assignedRoleId: "role_doc_exporter",
+      scopeType: "resource",
+      assignmentTenantId: "tenant_a",
+      scopeId: "doc_42",
+      delegationActorTenantId: "tenant_a",
+    });
+
+    // Test 13: No secret/token leakage in audit payload.
+    const serialized = JSON.stringify(audit);
+    expect(serialized).not.toContain("tok-admin-a");
+    expect(serialized).not.toContain("super-secret-value");
+    expect(serialized).not.toContain("Bearer");
+
+    // Audit records cannot be silently modified by the caller.
+    expect(Object.isFrozen(storedAuditEvents)).toBe(true);
+    expect(Object.isFrozen(audit)).toBe(true);
+    expect(Object.isFrozen(audit.metadataAllowlist)).toBe(true);
+    expect(() => {
+      (audit as { outcome: string }).outcome = "denied";
+    }).toThrow(TypeError);
+    expect(() => {
+      (storedAuditEvents as AuditEvent[]).push(audit);
+    }).toThrow(TypeError);
+    expect(defaultAuditDir.getAuditEvents()[0]?.outcome).toBe("succeeded");
+
+    // Custom AuditSinkPort receives frozen event as well.
+    const customSinkDir = makeDirectory({ auditSink: spyingSink });
+    await customSinkDir.assignRole(
+      {
+        id: "ra_audited_custom",
+        tenantId: "tenant_a",
+        userId: "u_bob",
+        roleId: "role_doc_viewer",
+        scopeType: "tenant",
+        assignedBy: "u_admin",
+        assignedAt: "2026-12-10T04:00:00.000Z",
+      },
+      adminActorA,
+      eventTimeMs
+    );
+    expect(capturedEvents).toHaveLength(1);
+    expect(Object.isFrozen(capturedEvents[0])).toBe(true);
+
+    // Test 12: Async and sync audit failures fail closed without committing unaudited assignment.
+    let shouldFailAudit = true;
+    const failingSink: AuditSinkPort = {
+      async record() {
+        if (shouldFailAudit) {
+          throw new Error("audit_backend_unavailable");
+        }
+      },
+    };
+    const failAuditDir = makeDirectory({ auditSink: failingSink });
+    const failedAssignment: RoleAssignment = {
+      id: "ra_audit_fail_1",
+      tenantId: "tenant_a",
+      userId: "u_bob",
+      roleId: "role_doc_viewer",
+      scopeType: "tenant",
+      assignedBy: "u_admin",
+      assignedAt: "2026-12-10T04:00:00.000Z",
+    };
+
+    await expect(failAuditDir.assignRole(failedAssignment, adminActorA, eventTimeMs)).rejects.toThrow(
+      "audit_record_failed"
+    );
+    expect(failAuditDir.getActiveRoleIds("tenant_a", "u_bob")).toEqual([]);
+
+    // Same assignment ID succeeds once audit sink recovers, proving failed attempt left no partial state.
+    shouldFailAudit = false;
+    await failAuditDir.assignRole(failedAssignment, adminActorA, eventTimeMs);
+    expect(failAuditDir.getActiveRoleIds("tenant_a", "u_bob")).toContain("role_doc_viewer");
   });
 
   it("enforces strict compatibility between RoleDefinition.scope and RoleAssignment.scopeType", async () => {
-    const dir = makeDirectory();
+    const dir = makeDirectory({
+      delegationRules: [
+        {
+          delegatorRoleId: "role_platform_admin",
+          allowedTargetRoleIds: ["role_platform_admin", "role_reader", "role_mod_admin"],
+        },
+      ],
+    });
     const { actorContext: adminActorA } = await authenticateTestActor("u_admin");
     const { actorContext: platformActor } = await authenticateTestActor("u_super");
 
-    // platform role rejects tenant, module, resource assignment scopes.
     for (const badScope of ["tenant", "module", "resource"] as const) {
-      expect(() =>
+      await expect(
         dir.assignRole(
           {
             id: `ra_plat_bad_${badScope}`,
@@ -994,11 +1308,10 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
           },
           platformActor
         )
-      ).toThrow("invalid_role_scope");
+      ).rejects.toThrow("invalid_role_scope");
     }
 
-    // tenant role rejects platform and module assignment scopes.
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_ten_bad_plat",
@@ -1010,8 +1323,8 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         platformActor
       )
-    ).toThrow("invalid_role_scope");
-    expect(() =>
+    ).rejects.toThrow("invalid_role_scope");
+    await expect(
       dir.assignRole(
         {
           id: "ra_ten_bad_mod",
@@ -1025,10 +1338,9 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         adminActorA
       )
-    ).toThrow("invalid_role_scope");
+    ).rejects.toThrow("invalid_role_scope");
 
-    // module role rejects platform, tenant, and resource assignment scopes.
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_mod_bad_plat",
@@ -1040,9 +1352,9 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         platformActor
       )
-    ).toThrow("invalid_role_scope");
+    ).rejects.toThrow("invalid_role_scope");
     for (const badScope of ["tenant", "resource"] as const) {
-      expect(() =>
+      await expect(
         dir.assignRole(
           {
             id: `ra_mod_bad_${badScope}`,
@@ -1056,7 +1368,7 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
           },
           adminActorA
         )
-      ).toThrow("invalid_role_scope");
+      ).rejects.toThrow("invalid_role_scope");
     }
   });
 
@@ -1072,7 +1384,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     expect(snapshot?.actorId).toBe("u_admin");
     expect(snapshot?.tenantId).toBe("tenant_a");
 
-    // Attempt runtime mutations on returned verified actor handle.
     expect(() => {
       (actorContext as { actorId: string }).actorId = "u_attacker";
     }).toThrow(TypeError);
@@ -1088,7 +1399,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
       Object.defineProperty(actorContext, "actorId", { value: "u_attacker" });
     }).toThrow(TypeError);
 
-    // Attempt runtime mutations on stored snapshot in verifiedAssignRoleActors.
     expect(() => {
       (snapshot as { actorId: string }).actorId = "u_attacker";
     }).toThrow(TypeError);
@@ -1098,7 +1408,6 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     expect(Reflect.set(snapshot!, "actorId", "u_attacker")).toBe(false);
     expect(Reflect.set(snapshot!, "tenantId", "tenant_b")).toBe(false);
 
-    // Attempt mutating authResult.tenantContext after authentication.
     if (authResult.authenticated) {
       authResult.tenantContext.actorId = "u_attacker";
       authResult.tenantContext.tenantId = "tenant_b";
@@ -1107,14 +1416,13 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
     expect(reDerived.actorId).toBe("u_admin");
     expect(reDerived.tenantId).toBe("tenant_a");
 
-    // Subsequent reads and role assignments retain original verified identity and tenant.
     const rereadSnapshot = readVerifiedAssignRoleActor(actorContext);
     expect(actorContext.actorId).toBe("u_admin");
     expect(actorContext.tenantId).toBe("tenant_a");
     expect(rereadSnapshot?.actorId).toBe("u_admin");
     expect(rereadSnapshot?.tenantId).toBe("tenant_a");
 
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_mutated_assigner",
@@ -1127,9 +1435,9 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         actorContext
       )
-    ).toThrow("assigner_actor_mismatch");
+    ).rejects.toThrow("assigner_actor_mismatch");
 
-    expect(() =>
+    await expect(
       dir.assignRole(
         {
           id: "ra_mutated_tenant",
@@ -1142,9 +1450,9 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope &
         },
         actorContext
       )
-    ).toThrow("tenant_scope_mismatch");
+    ).rejects.toThrow("tenant_scope_mismatch");
 
-    dir.assignRole(
+    await dir.assignRole(
       {
         id: "ra_immutable_ok",
         tenantId: "tenant_a",
