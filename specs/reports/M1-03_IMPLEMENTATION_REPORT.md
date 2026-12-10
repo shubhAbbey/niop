@@ -20,7 +20,7 @@
    - Preserved all unrelated constraints for platform administrators: sealed `AssignRoleActorContext` verification, `assignedBy === verifiedActor.actorId`, no self-assignment, role tenant binding (`role.tenantId`), strict scope compatibility (`isCompatibleRoleAssignmentScope`), and audit recording.
 2. **Fail-Closed Role Assignment Auditing ([packages/authorization/src/rbac.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/authorization/src/rbac.ts)):**
    - Wired `InMemoryRbacDirectory` to `AuditEvent` and `AuditSinkPort` from `@niop/core-contracts` (defaulting to an ephemeral `InMemoryAuditSink` per ADR-008 Option A, with optional injectable `seed.auditSink`).
-   - Runtime `assignRole(...)` is now `async` and emits a frozen `AuditEvent` containing `actorId` (sealed admin ID), `tenantId`, `action` (`"role.assign"`), `resourceType` (`"role_assignment"`), `resourceId`, `outcome` (`"succeeded"`), `reasonCode` (`"role_assigned"`), `correlationId` (from verified auth context), `occurredAt` (ISO timestamp), and strict `metadataAllowlist` (`assignmentId`, `targetUserId`, `assignedRoleId`, `scopeType`, optional `assignmentTenantId`/`scopeId`, `delegationActorTenantId`).
+   - Runtime `assignRole(...)` is now `async` and emits a frozen `AuditEvent` containing `actorId` (sealed admin ID), `tenantId` (`undefined` for `scopeType === "platform"`, otherwise target `assignment.tenantId`), `action` (`"role.assign"`), `resourceType` (`"role_assignment"`), `resourceId`, `outcome` (`"succeeded"`), `reasonCode` (`"role_assigned"`), `correlationId` (from verified auth context), `occurredAt` (ISO timestamp), and strict `metadataAllowlist` (`assignmentId`, `targetUserId`, `assignedRoleId`, `scopeType`, optional `assignmentTenantId`/`scopeId`, and `delegationActorTenantId` preserving the acting administrator's tenant).
    - Strips non-allowlisted properties via `pickAssignmentFields()` so bearer tokens, secrets, headers, or credentials never enter stored assignments or audit records.
    - Deep-freezes stored/returned `AuditEvent` objects and lists (`Object.freeze`) so callers cannot silently alter audit history.
    - If `auditSink.record(event)` rejects or throws, `assignRole(...)` throws `"audit_record_failed"` and does **not** commit the assignment into `this.assignments` (atomic rollback via pre-commit audit + `pendingAssignmentIds` lock).
@@ -40,7 +40,7 @@ All modified/added files remain strictly within M1-03:
 - `packages/authorization/src/rbac.ts` — fail-closed platform allowlists, fail-closed `AuditSinkPort` / `InMemoryAuditSink`, mandatory verified tenant context, delegation bounds, scope matrix.
 - `packages/authorization/src/policy.ts` — frozen policy config, scoped `ExceptionalSelfApprovalPolicy`, separation-of-duties enforcement.
 - `apps/api/src/main.ts` — constructor bootstrap wiring for `InMemoryRbacDirectory` & `RbacAuthorizationService`.
-- `packages/authorization/src/rbac.test.ts` (10 tests), `packages/authorization/src/policy.test.ts` (4 tests), `apps/api/src/main.test.ts` (14 tests).
+- `packages/authorization/src/rbac.test.ts` (11 tests), `packages/authorization/src/policy.test.ts` (4 tests), `apps/api/src/main.test.ts` (14 tests).
 - `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`, `specs/reports/M1-03_IMPLEMENTATION_REPORT.md`.
 
 ---
@@ -64,7 +64,7 @@ All modified/added files remain strictly within M1-03:
 |---|---:|---|
 | `pnpm build` | `0` | Built all 9 TypeScript workspace projects (`packages/*` + `apps/api`). |
 | `pnpm typecheck` | `0` | Passed strict `tsc --noEmit -p tsconfig.json` across all 9 TypeScript workspace projects. |
-| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | **13 test files, 72 tests passed, 0 failed, 0 skipped:**<br/>- `packages/core-contracts`: 4 passed<br/>- `packages/storage-ports`: 3 passed<br/>- `packages/integration-sdk`: 3 passed<br/>- `packages/authorization`: 29 passed (`index.test.ts` 5, `identity.test.ts` 10, `rbac.test.ts` 10, `policy.test.ts` 4)<br/>- `packages/module-sdk`: 3 passed<br/>- `packages/agent-sdk`: 3 passed<br/>- `packages/workflow-sdk`: 3 passed<br/>- `packages/platform-orchestrator`: 7 passed<br/>- `apps/api`: 14 passed (`main.test.ts` 14)<br/>- `tests/architecture.test.ts`: 3 passed |
+| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | **13 test files, 73 tests passed, 0 failed, 0 skipped:**<br/>- `packages/core-contracts`: 4 passed<br/>- `packages/storage-ports`: 3 passed<br/>- `packages/integration-sdk`: 3 passed<br/>- `packages/authorization`: 30 passed (`index.test.ts` 5, `identity.test.ts` 10, `rbac.test.ts` 11, `policy.test.ts` 4)<br/>- `packages/module-sdk`: 3 passed<br/>- `packages/agent-sdk`: 3 passed<br/>- `packages/workflow-sdk`: 3 passed<br/>- `packages/platform-orchestrator`: 7 passed<br/>- `apps/api`: 14 passed (`main.test.ts` 14)<br/>- `tests/architecture.test.ts`: 3 passed |
 | `git diff --check` | `0` | Zero whitespace errors or conflict markers. |
 
 *(Not executed: `apps/ai-service` Python tests are outside M1-03 TypeScript scope and were not run; `apps/api/src/main.test.ts` HTTP tests invoke `app.handleRequest(req, res)` directly via Node streams due to Windows sandbox loopback TCP `EACCES`.)*

@@ -112,7 +112,7 @@ function createRoleAssignmentAuditEvent(
 ): AuditEvent {
   return freezeAuditEvent({
     id: `aud_ra_${crypto.randomUUID()}`,
-    tenantId: assignment.tenantId ?? verifiedActor.tenantId,
+    tenantId: assignment.scopeType === "platform" ? undefined : assignment.tenantId,
     actorId: verifiedActor.actorId,
     action: ROLE_ASSIGN_PERMISSION_ID,
     resourceType: "role_assignment",

@@ -1281,6 +1281,104 @@ describe("M1-03 InMemoryRbacDirectory — deny-by-default RBAC, resource scope, 
     expect(failAuditDir.getActiveRoleIds("tenant_a", "u_bob")).toContain("role_doc_viewer");
   });
 
+  it("attributes platform-role assignment audits to undefined tenantId while preserving delegationActorTenantId and target tenant", async () => {
+    const { actorContext: platformActor } = await authenticateTestActor("u_super");
+    const dir = makeDirectory({
+      delegationRules: [
+        {
+          delegatorRoleId: "role_platform_admin",
+          allowedTargetRoleIds: ["role_platform_support", "role_tenant_admin", "role_mod_viewer", "role_doc_viewer"],
+        },
+      ],
+    });
+    const ts = Date.parse("2026-12-10T04:45:00.000Z");
+
+    // 1. Platform-scoped assignment: tenantId must be undefined; delegationActorTenantId preserves "org_platform".
+    await dir.assignRole(
+      {
+        id: "ra_plat_audit_1",
+        userId: "u_bob",
+        roleId: "role_platform_support",
+        scopeType: "platform",
+        assignedBy: "u_super",
+        assignedAt: "2026-12-10T04:45:00.000Z",
+      },
+      platformActor,
+      ts
+    );
+
+    // 2. Tenant-, module-, and resource-scoped assignments by platform admin into tenant_b preserve target tenantId.
+    await dir.assignRole(
+      {
+        id: "ra_plat_tenant_audit",
+        tenantId: "tenant_b",
+        userId: "u_bob",
+        roleId: "role_tenant_admin",
+        scopeType: "tenant",
+        assignedBy: "u_super",
+        assignedAt: "2026-12-10T04:45:00.000Z",
+      },
+      platformActor,
+      ts
+    );
+    await dir.assignRole(
+      {
+        id: "ra_plat_module_audit",
+        tenantId: "tenant_b",
+        userId: "u_bob",
+        roleId: "role_mod_viewer",
+        scopeType: "module",
+        scopeId: "mod_b",
+        assignedBy: "u_super",
+        assignedAt: "2026-12-10T04:45:00.000Z",
+      },
+      platformActor,
+      ts
+    );
+    await dir.assignRole(
+      {
+        id: "ra_plat_resource_audit",
+        tenantId: "tenant_b",
+        userId: "u_bob",
+        roleId: "role_doc_viewer",
+        scopeType: "resource",
+        scopeId: "doc_b_1",
+        assignedBy: "u_super",
+        assignedAt: "2026-12-10T04:45:00.000Z",
+      },
+      platformActor,
+      ts
+    );
+
+    const events = dir.getAuditEvents();
+    expect(events).toHaveLength(4);
+
+    const platEvent = events[0]!;
+    expect(platEvent.tenantId).toBeUndefined();
+    expect(platEvent.actorId).toBe("u_super");
+    expect(platEvent.resourceId).toBe("ra_plat_audit_1");
+    expect(platEvent.metadataAllowlist).toEqual({
+      assignmentId: "ra_plat_audit_1",
+      targetUserId: "u_bob",
+      assignedRoleId: "role_platform_support",
+      scopeType: "platform",
+      delegationActorTenantId: "org_platform",
+    });
+
+    for (const [idx, expectedScopeType] of ([
+      [1, "tenant"],
+      [2, "module"],
+      [3, "resource"],
+    ] as const)) {
+      const targetEvent = events[idx]!;
+      expect(targetEvent.tenantId).toBe("tenant_b");
+      expect(targetEvent.actorId).toBe("u_super");
+      expect(targetEvent.metadataAllowlist.assignmentTenantId).toBe("tenant_b");
+      expect(targetEvent.metadataAllowlist.scopeType).toBe(expectedScopeType);
+      expect(targetEvent.metadataAllowlist.delegationActorTenantId).toBe("org_platform");
+    }
+  });
+
   it("enforces strict compatibility between RoleDefinition.scope and RoleAssignment.scopeType", async () => {
     const dir = makeDirectory({
       delegationRules: [
