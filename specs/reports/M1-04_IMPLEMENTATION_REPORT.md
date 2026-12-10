@@ -6,8 +6,9 @@
 **Starting Branch & M1-03 Accepted Baseline SHA:** `test_dev` at `afb8c44546553eceead21e837b3e519407b6454e`
 **Initial M1-04 Implementation Commit:** `a9cbd1e8d295ab2efe31b49a138e99582f0627cd`
 **Global Entitlement ID Uniqueness Correction Commit:** `8cf06f65201c487d8e1b10728bdc3c7dfa418da5`
-**Report Reconciliation Commit:** `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`
-**Current `test_dev` HEAD:** `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`
+**Prior Report Reconciliation Commit:** `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`
+**Pre-Correction Reviewed Baseline (`test_dev` HEAD):** `8623dacb7d9fc91426be619ac196fc806d83b12f`
+**Latest Report-Only Correction:** Pending commit on `test_dev` (updates `specs/reports/M1-04_IMPLEMENTATION_REPORT.md` only)
 **Milestone:** M1-04 — Extension registry, catalogue and lifecycle (Canonical Phase 4)
 **Dependencies:** M1-00 accepted; M1-01 accepted; M1-02 accepted; M1-03 accepted
 **Status:** **Implemented and Test-Verified on `test_dev` — Pending Independent Source Review and Formal Owner Acceptance (Not Self-Accepted)**
@@ -81,10 +82,12 @@
   - `packages/module-sdk/src/extension-lifecycle.test.ts` — added test block `enforces global entitlement ID uniqueness across concurrent cross-tenant and multi-module requests without partial audit state` (9 total test blocks)
   - `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md` — updated `ENT-001` & `ENT-002` evidence
   - `specs/reports/M1-04_IMPLEMENTATION_REPORT.md` — recorded the global entitlement ID uniqueness fix and verified test counts
-- **Complete M1-04 File Set (committed across `a9cbd1e8d295ab2efe31b49a138e99582f0627cd`, `8cf06f65201c487d8e1b10728bdc3c7dfa418da5`, and `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`):**
+- **Complete M1-04 File Set (committed across `a9cbd1e8d295ab2efe31b49a138e99582f0627cd`, `8cf06f65201c487d8e1b10728bdc3c7dfa418da5`, `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`, and `8623dacb7d9fc91426be619ac196fc806d83b12f`):**
   - `packages/module-sdk/src/index.ts`, `packages/module-sdk/README.md`, `packages/module-sdk/src/semver.ts`, `packages/module-sdk/src/manifest-validator.ts`, `packages/module-sdk/src/catalog.ts`, `packages/module-sdk/src/entitlement.ts`, `packages/module-sdk/src/lifecycle.ts`, `packages/module-sdk/src/extension-lifecycle.test.ts`, `apps/api/src/extension-manifests.test.ts`, `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`, `specs/reports/M1-04_IMPLEMENTATION_REPORT.md`
-- **Report Reconciliation Commit (`6b9fad6eaf673ab0d74d0b5d1405f34f801c90df` on `test_dev`):**
-  - `specs/reports/M1-04_IMPLEMENTATION_REPORT.md` — recorded commit SHAs (`a9cbd1e8d295ab2efe31b49a138e99582f0627cd`, `8cf06f65201c487d8e1b10728bdc3c7dfa418da5`, `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`), `test_dev` HEAD reference, and review/acceptance stage separation without modifying implementation source or tests
+- **Pre-Correction Reviewed Baseline (`8623dacb7d9fc91426be619ac196fc806d83b12f` on `test_dev`, following `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`):**
+  - `specs/reports/M1-04_IMPLEMENTATION_REPORT.md` — recorded commit SHAs (`a9cbd1e8d295ab2efe31b49a138e99582f0627cd`, `8cf06f65201c487d8e1b10728bdc3c7dfa418da5`, `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`), `test_dev` baseline reference, and review/acceptance stage separation without modifying implementation source or tests
+- **Latest Report-Only Correction (pending commit against `8623dacb7d9fc91426be619ac196fc806d83b12f`):**
+  - `specs/reports/M1-04_IMPLEMENTATION_REPORT.md` — documentation-only update referencing pre-correction reviewed baseline `8623dacb7d9fc91426be619ac196fc806d83b12f` without modifying source code or tests
 
 ---
 
@@ -105,12 +108,12 @@
 ## 7. Governance, Stage Distinction & Acceptance Gate
 
 - **Distinct Verification & Governance Stages:**
-  - **Implementation:** Completed on `test_dev` in commit `a9cbd1e8d295ab2efe31b49a138e99582f0627cd` (initial M1-04 implementation and corrective baseline) and commit `8cf06f65201c487d8e1b10728bdc3c7dfa418da5` (global entitlement ID uniqueness correction). Report reconciliation committed in `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`.
-  - **Reported Test Verification:** Executed prior to commit `8cf06f65201c487d8e1b10728bdc3c7dfa418da5` against the exact code committed therein (`pnpm build`, `pnpm typecheck`, `pnpm test` — 15 test files, 84 passing tests — `pnpm test:architecture`, and `git diff --check` all exited `0`). No implementation source or test files were modified in the report reconciliation.
-  - **Source Review:** Ready for independent source and documentation review against `test_dev` HEAD `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`.
+  - **Implementation:** Completed on `test_dev` in commit `a9cbd1e8d295ab2efe31b49a138e99582f0627cd` (initial M1-04 implementation and corrective baseline) and commit `8cf06f65201c487d8e1b10728bdc3c7dfa418da5` (global entitlement ID uniqueness correction). Pre-correction report baseline committed in `8623dacb7d9fc91426be619ac196fc806d83b12f` (following `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`); latest report-only correction is pending commit.
+  - **Reported Test Verification:** Executed prior to commit `8cf06f65201c487d8e1b10728bdc3c7dfa418da5` against the exact code committed therein (`pnpm build`, `pnpm typecheck`, `pnpm test` — 15 test files, 84 passing tests — `pnpm test:architecture`, and `git diff --check` all exited `0`). No implementation source or test files were modified in the report-only correction.
+  - **Source Review:** Source-review target remains `test_dev` HEAD `8623dacb7d9fc91426be619ac196fc806d83b12f` (as the latest pending changes are documentation-only).
   - **Formal Owner Acceptance:** **Pending** — M1-04 is **not** self-accepted; formal acceptance requires explicit owner sign-off.
 - **No M1-01/M1-02/M1-03 regression:** All 3 foundation/auth/RBAC test suites (`core-contracts` 4, `authorization` 30, `apps/api/src/main.test.ts` 14) passed without modifying accepted M1-01/M1-02/M1-03 behavior.
 - **ADR-008 Option A preserved:** No PostgreSQL, Redis, durable queues, external services, or new microservices were introduced; all registry/entitlement/installation/audit state and locks remain process-local and ephemeral.
 - **NIOP manifests note (deferred to M1-05/M1-10):** `modules/it-helpdesk/module.json` still fails dependency resolution (`unknown_agent_reference:it-support-agent`) because `agents/it-support-agent/agent.json` is deferred outside M1-04.
 - **Release Classification (OD-11):** **Pre-Demonstration / Development Foundation Baseline**.
-- **Scope & Git Confirmations:** M1-05 was not started; no branches were merged; report reconciliation is recorded on `test_dev` HEAD `6b9fad6eaf673ab0d74d0b5d1405f34f801c90df`, and M1-04 awaits explicit owner acceptance.
+- **Scope & Git Confirmations:** M1-05 was not started; no branches were merged; `test_dev` pre-correction reviewed baseline HEAD is `8623dacb7d9fc91426be619ac196fc806d83b12f`, the latest report-only correction in `specs/reports/M1-04_IMPLEMENTATION_REPORT.md` is pending commit, and M1-04 awaits explicit owner acceptance.
