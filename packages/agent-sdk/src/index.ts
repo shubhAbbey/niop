@@ -32,5 +32,6 @@ export * from "./semver.js";
 export * from "./prompts.js";
 export * from "./manifest-validator.js";
 export * from "./catalog.js";
+export * from "./trusted-context.js";
 export * from "./runtime.js";
 export * from "./evaluation.js";

@@ -82,15 +82,19 @@ export function computePromptDigest(
   return crypto.createHash("sha256").update(canonical).digest("hex");
 }
 
-function deepFreeze<T>(value: T): T {
+function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
   if (typeof value === "object" && value !== null) {
+    if (seen.has(value)) {
+      return value;
+    }
+    seen.add(value);
     if (Array.isArray(value)) {
       for (const item of value) {
-        deepFreeze(item);
+        deepFreeze(item, seen);
       }
     } else {
       for (const nested of Object.values(value as Record<string, unknown>)) {
-        deepFreeze(nested);
+        deepFreeze(nested, seen);
       }
     }
     return Object.freeze(value);
@@ -225,12 +229,20 @@ export class InMemoryModelProfileRegistry implements ModelProfileRegistryPort {
   }
 }
 
+const MAX_SCHEMA_VALIDATION_DEPTH = 64;
+
 function validateValueAgainstRule(
   value: unknown,
   rule: SchemaFieldRule,
   path: string,
-  errors: string[]
+  errors: string[],
+  ancestors = new WeakSet<object>(),
+  depth = 0
 ): void {
+  if (depth > MAX_SCHEMA_VALIDATION_DEPTH) {
+    errors.push(`${path}:max_depth_exceeded`);
+    return;
+  }
   if (rule.type === "string") {
     if (typeof value !== "string") {
       errors.push(`${path}:expected_string`);
@@ -275,13 +287,22 @@ function validateValueAgainstRule(
       errors.push(`${path}:expected_array`);
       return;
     }
+    if (ancestors.has(value)) {
+      errors.push(`${path}:cyclic_reference`);
+      return;
+    }
     if (rule.maxItems !== undefined && value.length > rule.maxItems) {
       errors.push(`${path}:max_items`);
     }
     if (rule.itemRule) {
-      value.forEach((item, index) => {
-        validateValueAgainstRule(item, rule.itemRule!, `${path}[${index}]`, errors);
-      });
+      ancestors.add(value);
+      try {
+        value.forEach((item, index) => {
+          validateValueAgainstRule(item, rule.itemRule!, `${path}[${index}]`, errors, ancestors, depth + 1);
+        });
+      } finally {
+        ancestors.delete(value);
+      }
     }
     return;
   }
@@ -290,26 +311,35 @@ function validateValueAgainstRule(
     errors.push(`${path}:expected_object`);
     return;
   }
-
-  const record = value as Record<string, unknown>;
-  const propRules = rule.properties ?? {};
-  for (const [key, childRule] of Object.entries(propRules)) {
-    const childValue = record[key];
-    if (childValue === undefined) {
-      if (childRule.required) {
-        errors.push(`${path}.${key}:required`);
-      }
-      continue;
-    }
-    validateValueAgainstRule(childValue, childRule, `${path}.${key}`, errors);
+  if (ancestors.has(value)) {
+    errors.push(`${path}:cyclic_reference`);
+    return;
   }
 
-  if (rule.allowAdditionalProperties === false) {
-    for (const key of Object.keys(record)) {
-      if (!(key in propRules)) {
-        errors.push(`${path}.${key}:additional_property_forbidden`);
+  ancestors.add(value);
+  try {
+    const record = value as Record<string, unknown>;
+    const propRules = rule.properties ?? {};
+    for (const [key, childRule] of Object.entries(propRules)) {
+      const childValue = record[key];
+      if (childValue === undefined) {
+        if (childRule.required) {
+          errors.push(`${path}.${key}:required`);
+        }
+        continue;
+      }
+      validateValueAgainstRule(childValue, childRule, `${path}.${key}`, errors, ancestors, depth + 1);
+    }
+
+    if (rule.allowAdditionalProperties === false) {
+      for (const key of Object.keys(record)) {
+        if (!(key in propRules)) {
+          errors.push(`${path}.${key}:additional_property_forbidden`);
+        }
       }
     }
+  } finally {
+    ancestors.delete(value);
   }
 }
 

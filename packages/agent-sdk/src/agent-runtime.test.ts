@@ -19,6 +19,7 @@ import {
   InMemoryPromptRegistry,
   compareSemver,
   computeAgentManifestDigest,
+  createTrustedTenantContextBoundary,
   isValidSemver,
   parseSemver,
   satisfiesSemverRange,
@@ -196,8 +197,9 @@ function makeManifest(overrides: Partial<GovernedAgentManifestEnvelope> = {}): G
 describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluation", () => {
   const platReg = makeActor("u_plat_reg", "org_platform", "corr-reg-1");
   const platRev = makeActor("u_plat_rev", "org_platform", "corr-rev-1");
-  const tenantAUser = makeActor("u_tenant_a", "tenant_a", "corr-ta-1");
-  const tenantBUser = makeActor("u_tenant_b", "tenant_b", "corr-tb-1");
+  const contextBoundary = createTrustedTenantContextBoundary({ boundaryId: "test_server_boundary" });
+  const tenantAUser = contextBoundary.issueTrustedContext(makeActor("u_tenant_a", "tenant_a", "corr-ta-1"));
+  const tenantBUser = contextBoundary.issueTrustedContext(makeActor("u_tenant_b", "tenant_b", "corr-tb-1"));
 
   it("validates SemVer precision, prerelease ranges, canonical digests, and rejects malformed/secret/self-grant manifests", async () => {
     expect(isValidSemver("1.2.3")).toBe(true);
@@ -411,6 +413,7 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
 
     const runtime = new BoundedAgentRuntime({
       catalog,
+      trustedContextVerifier: contextBoundary.verifier,
       authorizationService: authService,
       entitlementService,
       requireModuleEntitlement: true,
@@ -596,6 +599,7 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
 
     const runtime = new BoundedAgentRuntime({
       catalog,
+      trustedContextVerifier: contextBoundary.verifier,
       authorizationService: authService,
       schemaRegistry: ports.schemaRegistry,
       promptRegistry: ports.promptRegistry,
@@ -713,6 +717,7 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
     // Fail-closed audit sink blocks false completed status.
     const auditFailRuntime = new BoundedAgentRuntime({
       catalog,
+      trustedContextVerifier: contextBoundary.verifier,
       authorizationService: authService,
       schemaRegistry: ports.schemaRegistry,
       promptRegistry: ports.promptRegistry,
@@ -762,6 +767,7 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
 
     const runtime = new BoundedAgentRuntime({
       catalog,
+      trustedContextVerifier: contextBoundary.verifier,
       authorizationService: authService,
       schemaRegistry: ports.schemaRegistry,
       promptRegistry: ports.promptRegistry,
@@ -785,6 +791,7 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
     };
     const mismatchedRuntime = new BoundedAgentRuntime({
       catalog,
+      trustedContextVerifier: contextBoundary.verifier,
       authorizationService: authService,
       schemaRegistry: ports.schemaRegistry,
       promptRegistry: ports.promptRegistry,
@@ -799,5 +806,477 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
         allowedToolIds: [],
       })
     ).toEqual({ status: "refused", reasonCode: "model_mode_mismatch" });
+  });
+
+  it("enforces tenant-context provenance and rejects missing, plain, cloned, cross-boundary, or forged contexts (Finding 1)", async () => {
+    const authService = makeAuthService({
+      allowedActors: new Map([
+        ["org_platform:u_plat_reg", new Set(["*"])],
+        ["org_platform:u_plat_rev", new Set(["*"])],
+        ["tenant_a:u_tenant_a", new Set(["alpha.use"])],
+      ]),
+    });
+    const { ports } = makeFixtureEnv();
+    const catalog = new AgentCatalogRegistry({ authorizationService: authService, validationPorts: ports });
+    await catalog.registerVersion(platReg, makeManifest({ allowedToolIds: [] }));
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "submit");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "approve");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "enable");
+
+    const completeSpy = vi.fn(
+      async (): Promise<ModelCompletionResponse> => ({
+        providerId: "provider-mock-a",
+        modelVersion: "mock-model-2026",
+        mode: "mock",
+        structuredOutput: { answer: "verified" },
+        outputTokens: 10,
+      })
+    );
+    const mockAdapter: ModelAdapterPort = {
+      providerId: "provider-mock-a",
+      mode: "mock",
+      complete: completeSpy,
+    };
+
+    expect(
+      () =>
+        new BoundedAgentRuntime({
+          catalog,
+          authorizationService: authService,
+          schemaRegistry: ports.schemaRegistry,
+          promptRegistry: ports.promptRegistry,
+          modelProfileRegistry: ports.modelProfileRegistry,
+          modelAdapters: new Map([["provider-mock-a", mockAdapter]]),
+        } as unknown as Parameters<typeof BoundedAgentRuntime extends new (o: infer O) => unknown ? never : never>)
+    ).toThrow("trusted_context_verifier_required");
+
+    const runtime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([["provider-mock-a", mockAdapter]]),
+    });
+
+    // 1. Missing trusted context is rejected before model call.
+    expect(
+      await runtime.invoke({
+        tenantContext: undefined as unknown as TenantContext,
+        agentId: "agent-alpha",
+        input: { query: "hi" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "untrusted_tenant_context" });
+
+    // 2. Structurally valid but unsealed plain caller object is rejected.
+    expect(
+      await runtime.invoke({
+        tenantContext: makeActor("u_tenant_a", "tenant_a", "corr-forged"),
+        agentId: "agent-alpha",
+        input: { query: "hi" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "untrusted_tenant_context" });
+
+    // 3. Spread clone overriding tenant/actor on a sealed handle is rejected.
+    expect(
+      await runtime.invoke({
+        tenantContext: { ...tenantAUser, tenantId: "tenant_b" },
+        agentId: "agent-alpha",
+        input: { query: "hi" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "untrusted_tenant_context" });
+
+    // 4. Context minted by another independent boundary cannot forge provenance for this runtime.
+    const rogueBoundary = createTrustedTenantContextBoundary({ boundaryId: "rogue" });
+    expect(
+      await runtime.invoke({
+        tenantContext: rogueBoundary.issueTrustedContext(makeActor("u_tenant_a", "tenant_a", "corr-r")),
+        agentId: "agent-alpha",
+        input: { query: "hi" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "untrusted_tenant_context" });
+
+    // 5. Cross-tenant actor lacks tenant_a permission even with a sealed handle.
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantBUser,
+        agentId: "agent-alpha",
+        input: { query: "hi" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "authorization_denied:missing_permission" });
+
+    // None of the invalid/untrusted/unauthorized calls touched the model adapter.
+    expect(completeSpy).toHaveBeenCalledTimes(0);
+
+    // 6. Valid server-derived sealed context works as expected.
+    const valid = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "hi" },
+      allowedToolIds: [],
+    });
+    expect(valid.status).toBe("completed");
+    expect(completeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps concurrency slots occupied after timeout or cancellation when adapters ignore AbortSignal until settlement (Finding 2)", async () => {
+    const authService = makeAuthService();
+    const { ports } = makeFixtureEnv();
+    const catalog = new AgentCatalogRegistry({ authorizationService: authService, validationPorts: ports });
+    await catalog.registerVersion(
+      platReg,
+      makeManifest({
+        maxExecutionMs: 30,
+        concurrencyBudget: 1,
+        allowedToolIds: [],
+      })
+    );
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "submit");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "approve");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "enable");
+
+    const deferredQueue: Array<{
+      resolve: (val: ModelCompletionResponse) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    let adapterCalls = 0;
+
+    // Deliberately ignores req.abortSignal and settles ONLY when manually resolved/rejected!
+    const uncooperativeAdapter: ModelAdapterPort = {
+      providerId: "provider-mock-a",
+      mode: "mock",
+      complete() {
+        adapterCalls += 1;
+        return new Promise<ModelCompletionResponse>((resolve, reject) => {
+          deferredQueue.push({ resolve, reject });
+        });
+      },
+    };
+
+    const runtime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([["provider-mock-a", uncooperativeAdapter]]),
+      perTenantAgentConcurrencyCap: 1,
+    });
+
+    // Timeout flow:
+    // 1. Invocation 1 starts and times out at ~30ms while uncooperative promise stays pending.
+    const firstResult = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "slow-ignore-abort" },
+      allowedToolIds: [],
+    });
+    expect(firstResult).toEqual({ status: "failed", reasonCode: "execution_timeout" });
+    expect(adapterCalls).toBe(1);
+    expect(deferredQueue).toHaveLength(1);
+    // 2. Concurrency slot remains occupied while adapter #1 is still running.
+    expect(runtime.getActiveConcurrencySnapshot().activeByAgent["agent-alpha"]).toBe(1);
+
+    // 3. Subsequent invocation MUST be refused when cap=1 is still occupied.
+    const secondBlocked = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "blocked-during-leak" },
+      allowedToolIds: [],
+    });
+    expect(secondBlocked).toEqual({ status: "refused", reasonCode: "concurrency_limit_exceeded" });
+    expect(adapterCalls).toBe(1);
+
+    // 4. Reject adapter #1 late -> no unhandled promise rejection AND slot is released.
+    deferredQueue[0]!.reject(new Error("late_adapter_failure"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(runtime.getActiveConcurrencySnapshot().activeByAgent["agent-alpha"]).toBeUndefined();
+
+    // 5. External AbortSignal cancellation while uncooperative adapter #2 ignores AbortSignal:
+    const externalCtrl = new AbortController();
+    const cancelPromise = runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "cancel-ignore-abort" },
+      allowedToolIds: [],
+      abortSignal: externalCtrl.signal,
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(adapterCalls).toBe(2);
+    externalCtrl.abort();
+    const cancelResult = await cancelPromise;
+    expect(cancelResult).toEqual({ status: "failed", reasonCode: "execution_cancelled" });
+    expect(runtime.getActiveConcurrencySnapshot().activeByAgent["agent-alpha"]).toBe(1);
+
+    // Invocation while cancelled uncooperative adapter #2 is still running is refused.
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "blocked-during-cancel" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "concurrency_limit_exceeded" });
+
+    // Resolve uncooperative adapter #2 -> slot releases -> subsequent invocation succeeds.
+    deferredQueue[1]!.resolve({
+      providerId: "provider-mock-a",
+      modelVersion: "mock-model-2026",
+      mode: "mock",
+      structuredOutput: { answer: "settled-late" },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(runtime.getActiveConcurrencySnapshot().activeByAgent["agent-alpha"]).toBeUndefined();
+
+    const thirdOkPromise = runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "now-succeeds" },
+      allowedToolIds: [],
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(adapterCalls).toBe(3);
+    deferredQueue[2]!.resolve({
+      providerId: "provider-mock-a",
+      modelVersion: "mock-model-2026",
+      mode: "mock",
+      structuredOutput: { answer: "recovered" },
+      outputTokens: 5,
+    });
+    const thirdOk = await thirdOkPromise;
+    expect(thirdOk.status).toBe("completed");
+    expect(runtime.getActiveConcurrencySnapshot().activeByAgent["agent-alpha"]).toBeUndefined();
+  });
+
+  it("enforces exact modelVersion identity between approved profile and adapter response (Finding 3)", async () => {
+    const authService = makeAuthService();
+    const { ports } = makeFixtureEnv();
+    const catalog = new AgentCatalogRegistry({ authorizationService: authService, validationPorts: ports });
+    await catalog.registerVersion(platReg, makeManifest({ allowedToolIds: [] }));
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "submit");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "approve");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "enable");
+
+    let returnedModelVersion: string = "mock-model-2026";
+    const adapter: ModelAdapterPort = {
+      providerId: "provider-mock-a",
+      mode: "mock",
+      async complete() {
+        return {
+          providerId: "provider-mock-a",
+          modelVersion: returnedModelVersion,
+          mode: "mock",
+          structuredOutput: { answer: "ok" },
+          outputTokens: 10,
+        };
+      },
+    };
+
+    const runtime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([["provider-mock-a", adapter]]),
+    });
+
+    // 1. Mismatched model version fails closed without recording usage or verified identity.
+    returnedModelVersion = "mock-model-unapproved-v2";
+    const mismatchRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "hi" },
+      allowedToolIds: [],
+    });
+    expect(mismatchRes).toEqual({ status: "failed", reasonCode: "model_version_mismatch" });
+    expect(runtime.getUsageEvents()).toHaveLength(0);
+    expect(runtime.getAuditEvents().at(-1)?.metadataAllowlist.modelIdentityVerified).toBe(false);
+
+    // 2. Missing/blank model version fails closed without recording usage or verified identity.
+    returnedModelVersion = "";
+    const missingRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "hi" },
+      allowedToolIds: [],
+    });
+    expect(missingRes).toEqual({ status: "failed", reasonCode: "missing_model_version" });
+    expect(runtime.getUsageEvents()).toHaveLength(0);
+    expect(runtime.getAuditEvents().at(-1)?.metadataAllowlist.modelIdentityVerified).toBe(false);
+
+    // 3. Exact matching model version succeeds and records verified identity & usage.
+    returnedModelVersion = "mock-model-2026";
+    const okRes = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "hi" },
+      allowedToolIds: [],
+    });
+    expect(okRes.status).toBe("completed");
+    expect(okRes.metadata?.modelVersion).toBe("mock-model-2026");
+    expect(runtime.getUsageEvents()).toHaveLength(1);
+    expect(runtime.getAuditEvents().at(-1)?.metadataAllowlist.modelIdentityVerified).toBe(true);
+  });
+
+  it("handles cyclic and deeply nested untrusted payloads safely without stack overflow (Finding 4)", async () => {
+    const authService = makeAuthService();
+    const { ports } = makeFixtureEnv();
+    const flexSchemaRegistry = new InMemoryJsonSchemaRegistry([
+      {
+        schemaId: "schema.flex.v1",
+        root: { type: "object", properties: { query: { type: "string", required: true } } },
+      },
+      {
+        schemaId: "schema.alpha.output.v1",
+        root: {
+          type: "object",
+          allowAdditionalProperties: false,
+          properties: { answer: { type: "string", required: true } },
+        },
+      },
+    ]);
+    const flexPorts: AgentManifestValidationPorts = {
+      ...ports,
+      schemaRegistry: flexSchemaRegistry,
+    };
+    const catalog = new AgentCatalogRegistry({ authorizationService: authService, validationPorts: flexPorts });
+    await catalog.registerVersion(
+      platReg,
+      makeManifest({
+        inputSchemaId: "schema.flex.v1",
+        maxInputBytes: 4096,
+        maxOutputBytes: 4096,
+        allowedToolIds: [],
+      })
+    );
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "submit");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "approve");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "enable");
+
+    let returnCyclicOutput = false;
+    const completeSpy = vi.fn(async (): Promise<ModelCompletionResponse> => {
+      if (returnCyclicOutput) {
+        const cyclicOut: Record<string, unknown> = { answer: "bad" };
+        cyclicOut.loop = cyclicOut;
+        return {
+          providerId: "provider-mock-a",
+          modelVersion: "mock-model-2026",
+          mode: "mock",
+          structuredOutput: cyclicOut,
+        };
+      }
+      return {
+        providerId: "provider-mock-a",
+        modelVersion: "mock-model-2026",
+        mode: "mock",
+        structuredOutput: { answer: "clean" },
+        outputTokens: 6,
+      };
+    });
+
+    const adapter: ModelAdapterPort = {
+      providerId: "provider-mock-a",
+      mode: "mock",
+      complete: completeSpy,
+    };
+
+    const runtime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: flexSchemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([["provider-mock-a", adapter]]),
+    });
+
+    // 1. Circular input rejected before model invocation without stack overflow.
+    const cyclicInput: Record<string, unknown> = { query: "cycle" };
+    cyclicInput.self = cyclicInput;
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: cyclicInput,
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "cyclic_input_forbidden" });
+
+    // 2. Circular untrustedContext rejected before model invocation.
+    const cyclicCtxItem: Record<string, unknown> = { source: "doc", content: "text" };
+    cyclicCtxItem.self = cyclicCtxItem;
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "ok" },
+        untrustedContext: [cyclicCtxItem as unknown as { source: string; content: string }],
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "cyclic_input_forbidden" });
+
+    // 3. Excessively deep nested payload fails closed cleanly before model invocation.
+    let deep: Record<string, unknown> = { leaf: "ok" };
+    for (let i = 0; i < 70; i += 1) {
+      deep = { nested: deep };
+    }
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "deep", extra: deep },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_depth_limit_exceeded" });
+
+    // 4. Nested security claim inside valid object remains detected before model invocation.
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "claim", nested: [{ authorizationDecision: "allow" }] },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "untrusted_security_field_in_input" });
+
+    // 5. Cyclic manifest validation fails cleanly without stack overflow.
+    const cyclicManifest = makeManifest() as unknown as Record<string, unknown>;
+    cyclicManifest.loop = cyclicManifest;
+    const cyclicManifestRes = validateAgentManifestStructure(cyclicManifest as unknown as GovernedAgentManifestEnvelope);
+    expect(cyclicManifestRes.valid).toBe(false);
+    expect(cyclicManifestRes.errors.some((e) => e.startsWith("cyclic_manifest_structure:"))).toBe(true);
+
+    expect(completeSpy).toHaveBeenCalledTimes(0);
+
+    // 6. Cyclic model output fails closed cleanly post-call.
+    returnCyclicOutput = true;
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "bad-out" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "failed", reasonCode: "cyclic_model_output" });
+
+    // 7. Valid non-cyclic shared DAG input completes normally.
+    returnCyclicOutput = false;
+    const sharedBranch = { tag: "safe" };
+    const dagOk = await runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: { query: "valid-dag", a: sharedBranch, b: sharedBranch },
+      allowedToolIds: [],
+    });
+    expect(dagOk.status).toBe("completed");
   });
 });

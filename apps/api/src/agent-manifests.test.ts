@@ -9,12 +9,22 @@ import {
   InMemoryJsonSchemaRegistry,
   InMemoryModelProfileRegistry,
   InMemoryPromptRegistry,
+  createTrustedTenantContextBoundary,
   validateAgentManifestStructure,
   type AgentManifestValidationPorts,
   type GovernedAgentManifestEnvelope,
   type ModelAdapterPort,
 } from "@niop/agent-sdk";
-import { InMemoryRbacDirectory, RbacAuthorizationService } from "@niop/authorization";
+import {
+  DevelopmentSimulatorIdentityProvider,
+  IdentityAuthenticationPipeline,
+  InMemoryChannelInstallationBinding,
+  InMemoryExternalIdentityResolver,
+  InMemoryRbacDirectory,
+  RbacAuthorizationService,
+  TrustedTenantContextResolver,
+  deriveAssignRoleActorContext,
+} from "@niop/authorization";
 import {
   ExtensionCatalogRegistry,
   ExtensionLifecycleService,
@@ -149,8 +159,88 @@ describe("M1-05 Repository agent manifests & end-to-end RBAC + entitlement + bou
     const platRevCtx = makeCtx("u_plat_rev", "org_platform", "corr-pv");
     const reqACtx = makeCtx("u_req_a", "tenant_a", "corr-ra");
     const ownerACtx = makeCtx("u_owner_a", "tenant_a", "corr-oa");
-    const empACtx = makeCtx("u_emp_a", "tenant_a", "corr-ea");
-    const empBCtx = makeCtx("u_emp_b", "tenant_b", "corr-eb");
+
+    const agentContextBoundary = createTrustedTenantContextBoundary({
+      boundaryId: "niop_api_server_boundary",
+      assertUpstreamAuthentication: (authResult) => {
+        deriveAssignRoleActorContext(authResult as Parameters<typeof deriveAssignRoleActorContext>[0]);
+      },
+    });
+
+    const empAuthPipeline = new IdentityAuthenticationPipeline({
+      identityProvider: new DevelopmentSimulatorIdentityProvider([
+        {
+          token: "tok-emp-a",
+          principal: {
+            actorId: "u_emp_a",
+            subject: "sub-emp-a",
+            provider: "dev-simulator",
+            status: "active",
+            mfaStatus: "none",
+          },
+        },
+        {
+          token: "tok-emp-b",
+          principal: {
+            actorId: "u_emp_b",
+            subject: "sub-emp-b",
+            provider: "dev-simulator",
+            status: "active",
+            mfaStatus: "none",
+          },
+        },
+      ]),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext-emp-a",
+          provider: "dev-simulator",
+          providerSubject: "sub-emp-a",
+          actorId: "u_emp_a",
+          tenantInstallationId: "inst-a",
+          verifiedAt: "2026-12-01T00:00:00Z",
+          status: "active",
+        },
+        {
+          id: "ext-emp-b",
+          provider: "dev-simulator",
+          providerSubject: "sub-emp-b",
+          actorId: "u_emp_b",
+          tenantInstallationId: "inst-b",
+          verifiedAt: "2026-12-01T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: new TrustedTenantContextResolver({
+        installations: [
+          { installationRef: "inst-a", tenantId: "tenant_a", status: "active" },
+          { installationRef: "inst-b", tenantId: "tenant_b", status: "active" },
+        ],
+        memberships: [
+          { tenantId: "tenant_a", userId: "u_emp_a", status: "active" },
+          { tenantId: "tenant_b", userId: "u_emp_b", status: "active" },
+        ],
+      }),
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst-a" },
+        sessionInstallationBindings: {
+          "tok-emp-a": "inst-a",
+          "tok-emp-b": "inst-b",
+        },
+      }),
+    });
+
+    const authResA = await empAuthPipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-emp-a" },
+      channel: "web",
+      correlationId: "corr-ea",
+    });
+    const authResB = await empAuthPipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-emp-b" },
+      channel: "web",
+      correlationId: "corr-eb",
+    });
+    const empACtx = agentContextBoundary.issueFromAuthenticationResult(authResA);
+    const empBCtx = agentContextBoundary.issueFromAuthenticationResult(authResB);
 
     // Prepare agent governance registries.
     const schemaRegistry = new InMemoryJsonSchemaRegistry([
@@ -246,6 +336,7 @@ describe("M1-05 Repository agent manifests & end-to-end RBAC + entitlement + bou
 
     const runtime = new BoundedAgentRuntime({
       catalog: agentCatalog,
+      trustedContextVerifier: agentContextBoundary.verifier,
       authorizationService: rbacAuth,
       entitlementService: entitlements,
       requireModuleEntitlement: true,
@@ -254,6 +345,17 @@ describe("M1-05 Repository agent manifests & end-to-end RBAC + entitlement + bou
       modelProfileRegistry,
       modelAdapters: new Map([["mock-llm", mockAdapter]]),
     });
+
+    // Unsealed plain object cannot bypass trusted server-derived context provenance.
+    const unsealedDenied = await runtime.invoke({
+      tenantContext: makeCtx("u_emp_a", "tenant_a", "corr-forged"),
+      agentId: "knowledge-agent",
+      moduleId: "knowledge-assistant",
+      input: { question: "What is leave policy?" },
+      allowedToolIds: ["knowledge.search"],
+    });
+    expect(unsealedDenied).toEqual({ status: "refused", reasonCode: "untrusted_tenant_context" });
+    expect(completeSpy).toHaveBeenCalledTimes(0);
 
     // 1. Before agent enablement & module entitlement -> refused with 0 adapter calls.
     await agentCatalog.registerVersion(platRegCtx, governedAgentManifest);

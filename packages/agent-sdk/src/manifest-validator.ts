@@ -107,39 +107,66 @@ export interface GovernedAgentManifestEnvelope extends AgentManifest {
   readonly manifestDigest?: string;
 }
 
-function canonicalizeForDigest(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeForDigest(item));
+const MAX_MANIFEST_SCAN_DEPTH = 32;
+
+function canonicalizeForDigest(
+  value: unknown,
+  ancestors = new WeakSet<object>(),
+  depth = 0
+): unknown {
+  if (depth > MAX_MANIFEST_SCAN_DEPTH) {
+    throw new Error("manifest_depth_limit_exceeded");
   }
-  if (typeof value === "object" && value !== null) {
+  if (typeof value !== "object" || value === null) {
+    return value;
+  }
+  if (ancestors.has(value)) {
+    throw new Error("cyclic_manifest_structure");
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => canonicalizeForDigest(item, ancestors, depth + 1));
+    }
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       const val = (value as Record<string, unknown>)[key];
       if (val !== undefined) {
-        out[key] = canonicalizeForDigest(val);
+        out[key] = canonicalizeForDigest(val, ancestors, depth + 1);
       }
     }
     return out;
+  } finally {
+    ancestors.delete(value);
   }
-  return value;
 }
 
 export function computeAgentManifestDigest(manifest: GovernedAgentManifestEnvelope): string {
   const digestable: Record<string, unknown> = {};
+  const ancestors = new WeakSet<object>([manifest as unknown as object]);
   for (const key of Object.keys(manifest).sort()) {
     if (MUTABLE_OR_DIGEST_AGENT_FIELDS.has(key)) {
       continue;
     }
     const value = (manifest as unknown as Record<string, unknown>)[key];
     if (value !== undefined) {
-      digestable[key] = canonicalizeForDigest(value);
+      digestable[key] = canonicalizeForDigest(value, ancestors, 1);
     }
   }
   return crypto.createHash("sha256").update(JSON.stringify(digestable)).digest("hex");
 }
 
-function scanSensitiveKeysAndValues(value: unknown, currentPath = "root"): string[] {
+function scanSensitiveKeysAndValues(
+  value: unknown,
+  currentPath = "root",
+  ancestors = new WeakSet<object>(),
+  depth = 0
+): string[] {
   const findings: string[] = [];
+  if (depth > MAX_MANIFEST_SCAN_DEPTH) {
+    findings.push(`manifest_depth_limit_exceeded:${currentPath}`);
+    return findings;
+  }
   if (typeof value === "string") {
     if (containsRawSecretPattern(value)) {
       findings.push(`forbidden_raw_secret:${currentPath}`);
@@ -149,25 +176,38 @@ function scanSensitiveKeysAndValues(value: unknown, currentPath = "root"): strin
   if (typeof value !== "object" || value === null) {
     return findings;
   }
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => {
-      findings.push(...scanSensitiveKeysAndValues(item, `${currentPath}[${index}]`));
-    });
+  if (ancestors.has(value)) {
+    findings.push(`cyclic_manifest_structure:${currentPath}`);
     return findings;
   }
-  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-    const lower = key.toLowerCase();
-    if (key !== "requiredPermissions" && key !== "maxTokens") {
-      if (
-        FORBIDDEN_SECRET_KEY_FRAGMENTS.some((frag) => lower.includes(frag)) ||
-        lower.includes("token")
-      ) {
-        findings.push(`forbidden_sensitive_field:${currentPath}.${key}`);
-      }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => {
+        findings.push(
+          ...scanSensitiveKeysAndValues(item, `${currentPath}[${index}]`, ancestors, depth + 1)
+        );
+      });
+      return findings;
     }
-    findings.push(...scanSensitiveKeysAndValues(nested, `${currentPath}.${key}`));
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      const lower = key.toLowerCase();
+      if (key !== "requiredPermissions" && key !== "maxTokens") {
+        if (
+          FORBIDDEN_SECRET_KEY_FRAGMENTS.some((frag) => lower.includes(frag)) ||
+          lower.includes("token")
+        ) {
+          findings.push(`forbidden_sensitive_field:${currentPath}.${key}`);
+        }
+      }
+      findings.push(
+        ...scanSensitiveKeysAndValues(nested, `${currentPath}.${key}`, ancestors, depth + 1)
+      );
+    }
+    return findings;
+  } finally {
+    ancestors.delete(value);
   }
-  return findings;
 }
 
 function validateUniqueStringList(

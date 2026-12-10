@@ -76,15 +76,19 @@ const PERMISSION_BY_TARGET_STATUS: Readonly<Record<AgentCatalogLifecycleStatus, 
   deprecated: "agent.catalog.deprecate",
 };
 
-function deepFreeze<T>(value: T): T {
+function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
   if (typeof value === "object" && value !== null) {
+    if (seen.has(value)) {
+      return value;
+    }
+    seen.add(value);
     if (Array.isArray(value)) {
       for (const item of value) {
-        deepFreeze(item);
+        deepFreeze(item, seen);
       }
     } else {
       for (const nested of Object.values(value as Record<string, unknown>)) {
-        deepFreeze(nested);
+        deepFreeze(nested, seen);
       }
     }
     return Object.freeze(value);

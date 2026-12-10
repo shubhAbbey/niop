@@ -16,6 +16,7 @@ import {
   type ModelProfileRegistryPort,
   type PromptRegistryPort,
 } from "./prompts.js";
+import type { TrustedTenantContextVerifier } from "./trusted-context.js";
 
 export interface ModelCompletionRequest {
   readonly tenantId: string;
@@ -95,6 +96,7 @@ export interface AgentRuntimePort {
 
 export interface BoundedAgentRuntimeOptions {
   readonly catalog: AgentCatalogRegistry;
+  readonly trustedContextVerifier: TrustedTenantContextVerifier;
   readonly authorizationService: AuthorizationServicePort;
   readonly entitlementService?: EntitlementServicePort;
   readonly requireModuleEntitlement?: boolean;
@@ -108,6 +110,12 @@ export interface BoundedAgentRuntimeOptions {
   readonly perTenantConcurrencyCap?: number;
   readonly perTenantAgentConcurrencyCap?: number;
   readonly nowProvider?: () => number;
+}
+
+export interface RuntimeConcurrencySnapshot {
+  readonly activeByAgent: Readonly<Record<string, number>>;
+  readonly activeByTenant: Readonly<Record<string, number>>;
+  readonly activeByTenantAgent: Readonly<Record<string, number>>;
 }
 
 const EXTRA_FORBIDDEN_REQUEST_KEYS = [
@@ -131,15 +139,19 @@ const EXTRA_FORBIDDEN_OUTPUT_SECURITY_KEYS = [
   "bypassBroker",
 ] as const;
 
-function deepFreeze<T>(value: T): T {
+function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
   if (typeof value === "object" && value !== null) {
+    if (seen.has(value)) {
+      return value;
+    }
+    seen.add(value);
     if (Array.isArray(value)) {
       for (const item of value) {
-        deepFreeze(item);
+        deepFreeze(item, seen);
       }
     } else {
       for (const nested of Object.values(value as Record<string, unknown>)) {
-        deepFreeze(nested);
+        deepFreeze(nested, seen);
       }
     }
     return Object.freeze(value);
@@ -183,43 +195,80 @@ class EphemeralUsageMeter implements UsageMeterPort {
   }
 }
 
-function hasValidTenantContext(ctx: TenantContext | undefined): ctx is TenantContext {
-  if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) {
-    return false;
-  }
-  return (
-    typeof ctx.tenantId === "string" &&
-    ctx.tenantId.trim().length > 0 &&
-    typeof ctx.actorId === "string" &&
-    ctx.actorId.trim().length > 0 &&
-    typeof ctx.channel === "string" &&
-    ctx.channel.trim().length > 0 &&
-    typeof ctx.correlationId === "string" &&
-    ctx.correlationId.trim().length > 0 &&
-    Array.isArray(ctx.roles)
-  );
+const MAX_PAYLOAD_SCAN_DEPTH = 64;
+const MAX_PAYLOAD_SCAN_NODES = 10_000;
+
+interface PayloadInspectionResult {
+  readonly hasCycle: boolean;
+  readonly depthExceeded: boolean;
+  readonly complexityExceeded: boolean;
+  readonly securityClaims: readonly string[];
 }
 
-function findNestedForbiddenSecurityClaims(value: unknown): string[] {
-  if (typeof value !== "object" || value === null) {
-    return [];
-  }
-  if (Array.isArray(value)) {
-    return value.flatMap((item) => findNestedForbiddenSecurityClaims(item));
-  }
-  const findings = new Set<string>(findForbiddenSecurityFields(value));
-  const record = value as Record<string, unknown>;
-  for (const key of EXTRA_FORBIDDEN_OUTPUT_SECURITY_KEYS) {
-    if (key in record) {
-      findings.add(key);
+function inspectUntrustedPayload(value: unknown): PayloadInspectionResult {
+  const ancestors = new WeakSet<object>();
+  const claims = new Set<string>();
+  let hasCycle = false;
+  let depthExceeded = false;
+  let complexityExceeded = false;
+  let visitedNodes = 0;
+
+  const visit = (node: unknown, depth: number): void => {
+    if (hasCycle || depthExceeded || complexityExceeded) {
+      return;
     }
-  }
-  for (const nested of Object.values(record)) {
-    for (const f of findNestedForbiddenSecurityClaims(nested)) {
-      findings.add(f);
+    if (depth > MAX_PAYLOAD_SCAN_DEPTH) {
+      depthExceeded = true;
+      return;
     }
-  }
-  return [...findings];
+    if (typeof node !== "object" || node === null) {
+      return;
+    }
+    if (ancestors.has(node)) {
+      hasCycle = true;
+      return;
+    }
+    visitedNodes += 1;
+    if (visitedNodes > MAX_PAYLOAD_SCAN_NODES) {
+      complexityExceeded = true;
+      return;
+    }
+
+    ancestors.add(node);
+    try {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          visit(item, depth + 1);
+          if (hasCycle || depthExceeded || complexityExceeded) return;
+        }
+        return;
+      }
+
+      for (const claim of findForbiddenSecurityFields(node)) {
+        claims.add(claim);
+      }
+      const record = node as Record<string, unknown>;
+      for (const key of EXTRA_FORBIDDEN_OUTPUT_SECURITY_KEYS) {
+        if (key in record) {
+          claims.add(key);
+        }
+      }
+      for (const nested of Object.values(record)) {
+        visit(nested, depth + 1);
+        if (hasCycle || depthExceeded || complexityExceeded) return;
+      }
+    } finally {
+      ancestors.delete(node);
+    }
+  };
+
+  visit(value, 0);
+  return {
+    hasCycle,
+    depthExceeded,
+    complexityExceeded,
+    securityClaims: Object.freeze([...claims]),
+  };
 }
 
 function safeJsonSerialize(value: unknown): string | undefined {
@@ -246,6 +295,7 @@ function safeJsonSerialize(value: unknown): string | undefined {
  */
 export class BoundedAgentRuntime implements AgentRuntimePort {
   private readonly catalog: AgentCatalogRegistry;
+  private readonly trustedContextVerifier: TrustedTenantContextVerifier;
   private readonly authorizationService: AuthorizationServicePort;
   private readonly entitlementService?: EntitlementServicePort;
   private readonly requireModuleEntitlement: boolean;
@@ -267,7 +317,14 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
   private readonly activeByTenantAgent = new Map<string, number>();
 
   constructor(options: BoundedAgentRuntimeOptions) {
+    if (
+      !options.trustedContextVerifier ||
+      typeof options.trustedContextVerifier.verify !== "function"
+    ) {
+      throw new Error("trusted_context_verifier_required");
+    }
     this.catalog = options.catalog;
+    this.trustedContextVerifier = options.trustedContextVerifier;
     this.authorizationService = options.authorizationService;
     this.entitlementService = options.entitlementService;
     this.requireModuleEntitlement = options.requireModuleEntitlement ?? false;
@@ -319,6 +376,14 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
 
   getUsageEvents(): readonly UsageEvent[] {
     return this.defaultUsageMeter ? this.defaultUsageMeter.getEvents() : Object.freeze([]);
+  }
+
+  getActiveConcurrencySnapshot(): RuntimeConcurrencySnapshot {
+    return Object.freeze({
+      activeByAgent: Object.freeze(Object.fromEntries(this.activeByAgent.entries())),
+      activeByTenant: Object.freeze(Object.fromEntries(this.activeByTenant.entries())),
+      activeByTenantAgent: Object.freeze(Object.fromEntries(this.activeByTenantAgent.entries())),
+    });
   }
 
   private async recordRuntimeAudit(input: {
@@ -409,14 +474,23 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       return { status: "refused", reasonCode: "invalid_invocation_request" };
     }
 
-    if (!hasValidTenantContext(request.tenantContext)) {
+    const verifiedSnapshot = this.trustedContextVerifier.verify(request.tenantContext);
+    if (!verifiedSnapshot) {
       await this.recordRuntimeAudit({
         agentId: typeof request.agentId === "string" ? request.agentId : "unknown",
         outcome: "denied",
-        reasonCode: "invalid_security_context",
+        reasonCode: "untrusted_tenant_context",
       });
-      return { status: "refused", reasonCode: "invalid_security_context" };
+      return { status: "refused", reasonCode: "untrusted_tenant_context" };
     }
+
+    const trustedContext: TenantContext = Object.freeze({
+      tenantId: verifiedSnapshot.tenantId,
+      actorId: verifiedSnapshot.actorId,
+      roles: [...verifiedSnapshot.roles],
+      channel: verifiedSnapshot.channel,
+      correlationId: verifiedSnapshot.correlationId,
+    });
 
     const forbiddenRootFields = [
       ...findForbiddenSecurityFields(request),
@@ -426,7 +500,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     ];
     if (forbiddenRootFields.length > 0) {
       await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: request.agentId,
         outcome: "denied",
         reasonCode: "caller_security_override_forbidden",
@@ -440,12 +514,72 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
 
     if (request.abortSignal?.aborted) {
       await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: request.agentId,
         outcome: "failed",
         reasonCode: "execution_cancelled",
       });
       return { status: "failed", reasonCode: "execution_cancelled" };
+    }
+
+    const inputInspection = inspectUntrustedPayload(request.input);
+    if (inputInspection.hasCycle) {
+      await this.recordRuntimeAudit({
+        tenantContext: trustedContext,
+        agentId: request.agentId,
+        outcome: "denied",
+        reasonCode: "cyclic_input_forbidden",
+      });
+      return { status: "refused", reasonCode: "cyclic_input_forbidden" };
+    }
+    if (inputInspection.depthExceeded || inputInspection.complexityExceeded) {
+      await this.recordRuntimeAudit({
+        tenantContext: trustedContext,
+        agentId: request.agentId,
+        outcome: "denied",
+        reasonCode: "input_depth_limit_exceeded",
+      });
+      return { status: "refused", reasonCode: "input_depth_limit_exceeded" };
+    }
+    if (inputInspection.securityClaims.length > 0) {
+      await this.recordRuntimeAudit({
+        tenantContext: trustedContext,
+        agentId: request.agentId,
+        outcome: "denied",
+        reasonCode: "untrusted_security_field_in_input",
+      });
+      return { status: "refused", reasonCode: "untrusted_security_field_in_input" };
+    }
+
+    if (request.untrustedContext !== undefined) {
+      const ctxInspection = inspectUntrustedPayload(request.untrustedContext);
+      if (ctxInspection.hasCycle) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: request.agentId,
+          outcome: "denied",
+          reasonCode: "cyclic_input_forbidden",
+        });
+        return { status: "refused", reasonCode: "cyclic_input_forbidden" };
+      }
+      if (ctxInspection.depthExceeded || ctxInspection.complexityExceeded) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: request.agentId,
+          outcome: "denied",
+          reasonCode: "input_depth_limit_exceeded",
+        });
+        return { status: "refused", reasonCode: "input_depth_limit_exceeded" };
+      }
+      if (ctxInspection.securityClaims.length > 0) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: request.agentId,
+          outcome: "denied",
+          reasonCode: "untrusted_security_field_in_input",
+        });
+        return { status: "refused", reasonCode: "untrusted_security_field_in_input" };
+      }
     }
 
     const readiness = await this.catalog.evaluateReadiness(request.agentId, request.agentVersion);
@@ -456,7 +590,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
 
     if (!readiness.ready || !catalogEntry) {
       await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: request.agentId,
         agentVersion: readiness.agentVersion,
         outcome: "denied",
@@ -467,18 +601,6 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
 
     const manifest = catalogEntry.manifest;
 
-    const inputSecurityClaims = findNestedForbiddenSecurityClaims(request.input);
-    if (inputSecurityClaims.length > 0) {
-      await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
-        agentId: manifest.id,
-        agentVersion: manifest.version,
-        outcome: "denied",
-        reasonCode: "untrusted_security_field_in_input",
-      });
-      return { status: "refused", reasonCode: "untrusted_security_field_in_input" };
-    }
-
     // Independent permission/policy check before entitlement/model access.
     const requiredActions =
       manifest.requiredPermissions.length > 0 ? manifest.requiredPermissions : ["agent.invoke"];
@@ -487,11 +609,11 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       let reason = "authorization_unavailable";
       try {
         const decision = await this.authorizationService.authorize({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           action,
           resourceType: "agent",
           resourceId: manifest.id,
-          resourceTenantId: request.tenantContext.tenantId,
+          resourceTenantId: trustedContext.tenantId,
           attributes: {
             agentVersion: manifest.version,
             capabilities: manifest.capabilities.join(","),
@@ -506,7 +628,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       if (!allowed) {
         const reasonCode = `authorization_denied:${reason}`;
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "denied",
@@ -520,7 +642,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     if (this.entitlementService || this.requireModuleEntitlement || request.moduleId !== undefined) {
       if (!this.entitlementService) {
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "denied",
@@ -530,7 +652,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       }
       if (!request.moduleId || !request.moduleId.trim()) {
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "denied",
@@ -542,7 +664,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         let entitled = false;
         try {
           entitled = await this.entitlementService.isEntitled(
-            request.tenantContext.tenantId,
+            trustedContext.tenantId,
             request.moduleId,
             cap
           );
@@ -551,7 +673,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         }
         if (!entitled) {
           await this.recordRuntimeAudit({
-            tenantContext: request.tenantContext,
+            tenantContext: trustedContext,
             agentId: manifest.id,
             agentVersion: manifest.version,
             outcome: "denied",
@@ -575,7 +697,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       if (!declaredTools.has(requestedTool)) {
         const reasonCode = `undeclared_tool_requested:${requestedTool}`;
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "denied",
@@ -586,7 +708,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       effectiveTools.add(requestedTool);
     }
 
-    // Resolve prompt, model profile, and adapter without mixing mock vs live or draft prompts.
+    // Resolve prompt, model profile, and adapter without mixing mock vs live or wrong providers.
     const prompt = await this.promptRegistry.getPrompt(manifest.promptId!, manifest.promptVersion!);
     if (!prompt || prompt.status !== "approved") {
       return { status: "refused", reasonCode: "prompt_not_approved" };
@@ -600,6 +722,9 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     const modelAdapter = this.resolveModelAdapter(modelProfile.providerId);
     if (!modelAdapter || typeof modelAdapter.complete !== "function") {
       return { status: "failed", reasonCode: "model_adapter_unavailable" };
+    }
+    if (modelAdapter.providerId !== modelProfile.providerId) {
+      return { status: "refused", reasonCode: "model_provider_mismatch" };
     }
     if (modelAdapter.mode !== modelProfile.mode) {
       return { status: "refused", reasonCode: "model_mode_mismatch" };
@@ -631,7 +756,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     const inputBytes = Buffer.byteLength(userContent, "utf8");
     if (inputBytes > manifest.maxInputBytes!) {
       await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: manifest.id,
         agentVersion: manifest.version,
         outcome: "denied",
@@ -645,7 +770,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       (serializedUntrustedContext && containsRawSecretPattern(serializedUntrustedContext))
     ) {
       await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: manifest.id,
         agentVersion: manifest.version,
         outcome: "denied",
@@ -658,7 +783,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     if (!inputValidation.valid) {
       const reasonCode = `input_schema_validation_failed:${inputValidation.errors[0] ?? "invalid"}`;
       await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: manifest.id,
         agentVersion: manifest.version,
         outcome: "denied",
@@ -677,13 +802,13 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     }
 
     const releaseSlots = this.tryAcquireConcurrencySlots(
-      request.tenantContext.tenantId,
+      trustedContext.tenantId,
       manifest.id,
       manifest.concurrencyBudget!
     );
     if (!releaseSlots) {
       await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: manifest.id,
         agentVersion: manifest.version,
         outcome: "denied",
@@ -696,24 +821,60 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
     const controller = new AbortController();
     let timerId: ReturnType<typeof setTimeout> | undefined;
     let onExternalAbort: (() => void) | undefined;
+    let adapterStarted = false;
+    let adapterSettled = false;
+    let postProcessingDone = false;
+    const releaseIfSettled = (): void => {
+      if ((!adapterStarted || adapterSettled) && postProcessingDone) {
+        releaseSlots();
+      }
+    };
 
     try {
       let response: ModelCompletionResponse;
       try {
-        const adapterPromise = modelAdapter.complete({
-          tenantId: request.tenantContext.tenantId,
-          modelProfileRef: modelProfile.id,
-          promptId: prompt.promptId,
-          promptVersion: prompt.version,
-          systemInstruction: prompt.systemInstruction,
-          userContent,
-          outputSchemaId: manifest.outputSchemaId,
-          maxTokens: effectiveMaxTokens,
-          timeoutMs: manifest.maxExecutionMs,
-          correlationId: request.tenantContext.correlationId,
-          abortSignal: controller.signal,
-        });
-        // Prevent unhandled rejection if timeout/cancellation wins the race first.
+        if (request.abortSignal?.aborted) {
+          controller.abort("cancelled");
+          throw new Error("execution_cancelled");
+        }
+
+        adapterStarted = true;
+        let rawAdapterPromise: Promise<ModelCompletionResponse>;
+        try {
+          rawAdapterPromise = Promise.resolve(
+            modelAdapter.complete({
+              tenantId: trustedContext.tenantId,
+              modelProfileRef: modelProfile.id,
+              promptId: prompt.promptId,
+              promptVersion: prompt.version,
+              systemInstruction: prompt.systemInstruction,
+              userContent,
+              outputSchemaId: manifest.outputSchemaId,
+              maxTokens: effectiveMaxTokens,
+              timeoutMs: manifest.maxExecutionMs,
+              correlationId: trustedContext.correlationId,
+              abortSignal: controller.signal,
+            })
+          );
+        } catch (syncErr) {
+          adapterSettled = true;
+          throw syncErr;
+        }
+
+        // Concurrency slots stay occupied until BOTH post-processing finishes AND
+        // the underlying adapter promise actually settles (even if it ignores AbortSignal).
+        const adapterPromise = rawAdapterPromise.then(
+          (val) => {
+            adapterSettled = true;
+            releaseIfSettled();
+            return val;
+          },
+          (err) => {
+            adapterSettled = true;
+            releaseIfSettled();
+            throw err;
+          }
+        );
         adapterPromise.catch(() => {});
 
         const timeoutPromise = new Promise<never>((_, reject) => {
@@ -726,10 +887,6 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         const racePromises: Promise<ModelCompletionResponse>[] = [adapterPromise, timeoutPromise];
 
         if (request.abortSignal) {
-          if (request.abortSignal.aborted) {
-            controller.abort("cancelled");
-            throw new Error("execution_cancelled");
-          }
           const abortPromise = new Promise<never>((_, reject) => {
             onExternalAbort = () => {
               controller.abort("cancelled");
@@ -750,7 +907,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
               ? "execution_cancelled"
               : "model_adapter_failed";
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
@@ -764,21 +921,61 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         return { status: "failed", reasonCode };
       }
 
-      // Verify model response identity & live/mock mode integrity.
+      // Verify model response provider, mode, and exact approved modelVersion identity.
       if (
         typeof response !== "object" ||
         response === null ||
         response.providerId !== modelAdapter.providerId ||
+        response.providerId !== modelProfile.providerId ||
         response.mode !== modelAdapter.mode
       ) {
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
           reasonCode: "model_response_mode_mismatch",
+          metadata: {
+            executionId,
+            modelIdentityVerified: false,
+          },
         });
         return { status: "failed", reasonCode: "model_response_mode_mismatch" };
+      }
+
+      if (typeof response.modelVersion !== "string" || !response.modelVersion.trim()) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: manifest.id,
+          agentVersion: manifest.version,
+          outcome: "failed",
+          reasonCode: "missing_model_version",
+          metadata: {
+            executionId,
+            providerId: modelProfile.providerId,
+            mode: modelProfile.mode,
+            modelIdentityVerified: false,
+          },
+        });
+        return { status: "failed", reasonCode: "missing_model_version" };
+      }
+
+      if (response.modelVersion !== modelProfile.modelVersion) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: manifest.id,
+          agentVersion: manifest.version,
+          outcome: "failed",
+          reasonCode: "model_version_mismatch",
+          metadata: {
+            executionId,
+            providerId: modelProfile.providerId,
+            expectedModelVersion: modelProfile.modelVersion,
+            mode: modelProfile.mode,
+            modelIdentityVerified: false,
+          },
+        });
+        return { status: "failed", reasonCode: "model_version_mismatch" };
       }
 
       // Enforce token budgets where supported by the model adapter response.
@@ -799,7 +996,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       }
       if (response.outputTokens !== undefined && response.outputTokens > effectiveMaxTokens) {
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
@@ -813,10 +1010,33 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         return { status: "failed", reasonCode: "token_budget_exceeded" };
       }
 
+      // Cycle-safe and depth-bounded security scan of untrusted model output.
+      const outputInspection = inspectUntrustedPayload(response.structuredOutput);
+      if (outputInspection.hasCycle) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: manifest.id,
+          agentVersion: manifest.version,
+          outcome: "failed",
+          reasonCode: "cyclic_model_output",
+        });
+        return { status: "failed", reasonCode: "cyclic_model_output" };
+      }
+      if (outputInspection.depthExceeded || outputInspection.complexityExceeded) {
+        await this.recordRuntimeAudit({
+          tenantContext: trustedContext,
+          agentId: manifest.id,
+          agentVersion: manifest.version,
+          outcome: "failed",
+          reasonCode: "output_depth_limit_exceeded",
+        });
+        return { status: "failed", reasonCode: "output_depth_limit_exceeded" };
+      }
+
       const serializedOutput = safeJsonSerialize(response.structuredOutput);
       if (serializedOutput === undefined) {
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
@@ -828,7 +1048,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       const outputBytes = Buffer.byteLength(serializedOutput, "utf8");
       if (outputBytes > manifest.maxOutputBytes!) {
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
@@ -839,10 +1059,10 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
 
       if (
         containsRawSecretPattern(serializedOutput) ||
-        findNestedForbiddenSecurityClaims(response.structuredOutput).length > 0
+        outputInspection.securityClaims.length > 0
       ) {
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
@@ -858,7 +1078,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       if (!outputValidation.valid) {
         const reasonCode = `output_schema_validation_failed:${outputValidation.errors[0] ?? "invalid"}`;
         await this.recordRuntimeAudit({
-          tenantContext: request.tenantContext,
+          tenantContext: trustedContext,
           agentId: manifest.id,
           agentVersion: manifest.version,
           outcome: "failed",
@@ -901,7 +1121,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
         if (!effectiveTools.has(toolId) || !declaredTools.has(toolId)) {
           const reasonCode = `undeclared_tool_proposed:${toolId}`;
           await this.recordRuntimeAudit({
-            tenantContext: request.tenantContext,
+            tenantContext: trustedContext,
             agentId: manifest.id,
             agentVersion: manifest.version,
             outcome: "denied",
@@ -922,8 +1142,8 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       try {
         await this.usageMeter.record({
           id: `usg_agt_${crypto.randomUUID()}`,
-          tenantId: request.tenantContext.tenantId,
-          actorId: request.tenantContext.actorId,
+          tenantId: trustedContext.tenantId,
+          actorId: trustedContext.actorId,
           category: "agent_execution",
           provider: response.providerId,
           model: response.modelVersion,
@@ -944,7 +1164,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
 
       const completionReason = response.mode === "mock" ? "completed_mock" : "completed";
       const audited = await this.recordRuntimeAudit({
-        tenantContext: request.tenantContext,
+        tenantContext: trustedContext,
         agentId: manifest.id,
         agentVersion: manifest.version,
         outcome: "succeeded",
@@ -957,6 +1177,7 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
           providerId: response.providerId,
           modelVersion: response.modelVersion,
           mode: response.mode,
+          modelIdentityVerified: true,
           proposedToolCount: validatedToolCalls.length,
         },
       });
@@ -995,7 +1216,8 @@ export class BoundedAgentRuntime implements AgentRuntimePort {
       if (request.abortSignal && onExternalAbort) {
         request.abortSignal.removeEventListener("abort", onExternalAbort);
       }
-      releaseSlots();
+      postProcessingDone = true;
+      releaseIfSettled();
     }
   }
 }
