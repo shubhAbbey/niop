@@ -1,5 +1,11 @@
 import type { ModuleManifest, TenantContext } from "@niop/core-contracts";
 
+export * from "./semver.js";
+export * from "./manifest-validator.js";
+export * from "./catalog.js";
+export * from "./entitlement.js";
+export * from "./lifecycle.js";
+
 export interface ModuleRegistryPort {
   register(manifest: ModuleManifest): void;
   get(moduleId: string): ModuleManifest | undefined;
@@ -18,8 +24,9 @@ export interface ModuleCompatibilityValidatorPort {
 }
 
 /**
- * In-memory module manifest registry for foundation tests and local demos.
- * Full lifecycle governance, versioning, and entitlement readiness belong in M1-04.
+ * In-memory module manifest registry preserved for foundation tests and local demos.
+ * Full M1-04 governance, versioning, lifecycle, and readiness use ExtensionCatalogRegistry,
+ * TenantEntitlementManager, and ExtensionLifecycleService.
  */
 export class InMemoryModuleRegistry implements ModuleRegistryPort {
   private readonly modules = new Map<string, ModuleManifest>();

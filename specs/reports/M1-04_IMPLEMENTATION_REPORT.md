@@ -1,0 +1,100 @@
+# M1-04 Implementation & Final Corrective Pass Report — Extension Registry, Catalogue and Lifecycle
+
+**Date:** 2026-12-10
+**Project:** NAVOSYS Intelligent Operations Platform (NIOP)
+**Repository:** `shubhAbbey/niop` (`C:\Users\Shubham\OneDrive\Desktop\NIOP\niop-mvp1`)
+**Starting Branch & HEAD SHA:** `test_dev` at `afb8c44546553eceead21e837b3e519407b6454e`
+**Final Branch & HEAD SHA:** `test_dev` at `afb8c44546553eceead21e837b3e519407b6454e` (uncommitted working tree, no commit/push/merge performed)
+**Milestone:** M1-04 — Extension registry, catalogue and lifecycle (Canonical Phase 4)
+**Dependencies:** M1-00 accepted; M1-01 accepted; M1-02 accepted; M1-03 accepted
+**Status:** **Implemented and Tested — Pending Explicit Owner Acceptance (Not Self-Accepted)**
+
+---
+
+## 1. Mandatory Blocker Corrections
+
+### Blocker 1 — Entitlement version and capability enforcement
+- **`installForTenant()` ([packages/module-sdk/src/lifecycle.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/lifecycle.ts)):** Validates `requestedVersion` with `isValidSemver()` and enforces `satisfiesSemverRange(version, entitlement.moduleVersionConstraint)` for both explicitly requested versions and resolved catalog versions, throwing `entitlement_version_constraint_mismatch` when outside the entitlement constraint.
+- **`isEntitled()` & exact installed version ([packages/module-sdk/src/entitlement.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/entitlement.ts), [packages/module-sdk/src/lifecycle.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/lifecycle.ts)):**
+  - `TenantEntitlementManager` accepts an `installedVersionProvider` (and optional 4th `installedVersion` argument on `isEntitled`) so capability and constraint checks evaluate **strictly the exact installed catalog version** (`catalog.getVersion(moduleId, exactVersion)`), never falling back to a newer approved version.
+  - `ExtensionLifecycleService.evaluateReadinessInternal()` verifies `satisfiesSemverRange(installation.moduleVersion, entitlement.moduleVersionConstraint)` and checks both `manifest.capabilities.includes(requiredCapability)` against the installed version and `entitlement.grantedCapabilities.includes(requiredCapability)` before calling `isEntitled`.
+
+### Blocker 2 — Mandatory capability and permission registry validation
+- **Mandatory vs. conditionally required registries ([packages/module-sdk/src/manifest-validator.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/manifest-validator.ts)):**
+  - Under `specs/NIOP_MVP1_ENGINEERING_SPEC_AGY.md` Section 7.2 (`capabilities` and `requiredPermissions` are required on every `ModuleManifest` and must be registered), `capabilityCatalog` and `permissionCatalog` are mandatory on `ManifestValidationPorts`. Missing or throwing registries now fail closed with `dependency_resolver_unavailable:capabilityCatalog` / `dependency_resolver_unavailable:permissionCatalog`.
+  - Optional dependency declarations (`requiredPackages`, `requiredAgents`, `requiredWorkflows`, non-empty `requiredIntegrations`, and `configSchemaRef`) remain optional when absent on the manifest, and fail closed whenever declared if their corresponding resolver (`packageCatalog`, `agentResolver`, `workflowResolver`, `integrationReadiness`, `configSchemaRegistry`) is missing or throws.
+- **Consistent registration & publication enforcement ([packages/module-sdk/src/catalog.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/catalog.ts)):** Removed `requireRegisteredCatalogsOnPublish`. Both `registerVersion()`, `updateDraftVersion()`, and `transitionLifecycle(..., "pending_review" | "approved" | "enabled")` invoke `validateExtensionManifest()` consistently so neither draft registration nor publication can bypass mandatory registry validation.
+
+### Blocker 3 — Complete manifest integrity and digest coverage
+- **Strict schema validation ([packages/module-sdk/src/manifest-validator.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/manifest-validator.ts)):** `validateManifestStructure()` enforces exact `ALLOWED_TOP_LEVEL_MANIFEST_FIELDS` (matching `@niop/core-contracts`'s `ModuleManifest`) and `ALLOWED_PACKAGE_DEPENDENCY_FIELDS` (`id`, `range`), rejecting unknown top-level (`unknown_manifest_field:*`) and nested (`unknown_package_dependency_field:*`) keys as well as self-grant fields and secrets.
+- **Complete canonical digest:** `computeManifestDigest()` hashes every property of the canonicalized manifest except the explicitly documented mutable/digest envelope keys (`status`, `lifecycleStatus`, `manifestDigest`), preserving key-order invariance while reflecting changes to any security-relevant top-level or nested field. Verified compatible with `modules/knowledge-assistant/module.json`, `modules/document-intelligence/module.json`, and `modules/it-helpdesk/module.json`.
+
+---
+
+## 2. Final Corrective Pass (Review Findings 4–6 / Findings 1–3 & Doc Clarification)
+
+- **Finding 1 — Exact installed-version entitlement enforcement ([packages/module-sdk/src/entitlement.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/entitlement.ts)):**
+  - Removed the fallback to `catalog.resolveApprovedVersion()` from `TenantEntitlementManager.isEntitled()`. When neither the explicit `installedVersion` argument nor `installedVersionProvider` supplies an exact installed version, `isEntitled()` now fails closed (`false`).
+  - Added an explicitly named separate grant-only operation `hasActiveCapabilityGrant(tenantId, moduleId, capability)` for installation-independent active grant inspection so grant checks cannot be confused with installed-extension authorization.
+  - Refactored `isEntitled()` to retrieve `getEntitlement(tenantId, moduleId)` **exactly once** and evaluate status (`enabled`), validity bounds (`validFrom`, `validUntil` with `Number.isFinite`), capability grant, and `moduleVersionConstraint` via shared `isEntitlementGrantActiveForCapability()` on that single consistent snapshot (eliminating the TOCTOU second read), then verify the exact catalog version (`approved`/`enabled` and manifest capability).
+  - Preserved tenant isolation, entitlement version constraint enforcement (`satisfiesSemverRange`), exact installed manifest capability checks, and `ExtensionLifecycleService` readiness enforcement.
+- **Finding 2 — Whole-comparator-set SemVer prerelease evaluation ([packages/module-sdk/src/semver.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/semver.ts)):**
+  - Replaced per-comparator prerelease admission with comparator-set (whole-branch) prerelease admission in `matchesBranch()` using `compareByOperator()`: a prerelease version matches a branch only if every comparator in that branch passes AND at least one comparator in the branch specifies a prerelease tag on the exact same `[major, minor, patch]` tuple.
+  - Preserved arbitrary-precision `BigInt` comparisons for `^`, `~`, explicit prerelease comparators, stable versions, and boundary values above `Number.MAX_SAFE_INTEGER`.
+- **Finding 3 — Defensive manifest snapshot against async mutation ([packages/module-sdk/src/catalog.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/catalog.ts)):**
+  - Both `registerVersion()` and `updateDraftVersion()` now take an immediate `deepFreeze(structuredClone(manifest))` snapshot at method entry and use that frozen snapshot exclusively for structural validation, authorization checks, asynchronous registry/dependency validation, canonical digest computation, and storage.
+  - Added regression test verifying mid-flight caller mutations during async `capabilityCatalog` pauses and post-call mutations cannot alter stored manifests, nested arrays/objects, or digests.
+- **Documentation Clarification ([packages/module-sdk/src/lifecycle.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/module-sdk/src/lifecycle.ts)):**
+  - Clarified JSDoc on `ExtensionLifecycleService.validate()` that it is synchronous structural-only validation and does not replace authoritative asynchronous registry and dependency validation (`validateExtensionManifest` / `ExtensionCatalogRegistry` / `checkReadiness`).
+
+---
+
+## 3. Earlier Review Findings — Investigation & Disposition
+
+- **A. SemVer numeric precision (`packages/module-sdk/src/semver.ts`) — FIXED:** Replaced JS `Number` parsing and comparison with arbitrary-precision `BigInt` across `parseSemver()`, `compareSemver()`, and `expandTokenToComparators()` (`^`/`~` upper bounds), eliminating precision loss above `Number.MAX_SAFE_INTEGER`.
+- **B. Entitlement separation of duties (`packages/module-sdk/src/entitlement.ts`) — FIXED:** Extended explicit defense-in-depth requester-vs-actor checks across `under_review`, `approved`, and `rejected` (`self_review_forbidden` / `self_approval_forbidden`), in addition to passing `requestedBy` to `AuthorizationServicePort.authorize`.
+- **C. Concurrent governance transitions (`catalog.ts`, `entitlement.ts`, `lifecycle.ts`) — FIXED:** Added process-local serialized promise queues (`withVersionLock`, `withPairLock`, `withInstallLock`) per resource key under ADR-008 Option A (no database or distributed lock) so concurrent async transitions re-read committed state in order and cannot overwrite rejected/revoked/approved decisions.
+- **D. Audit consistency (`catalog.ts`, `entitlement.ts`, `lifecycle.ts`) — FIXED:** All three governance managers now default to an internal ephemeral `Ephemeral*AuditSink` (`getAuditEvents()` exposed cleanly) when `auditSink` is omitted, validate custom `AuditSinkPort` objects (`invalid_audit_sink`), and record a frozen `AuditEvent` **before** committing state inside the serialized lock so failed audit writes throw `audit_record_failed` without mutating state.
+- **E. Dependency resolver test accuracy (`packages/module-sdk/src/extension-lifecycle.test.ts`) — FIXED:** Replaced the early-exit uninstalled check with a live installed/configured/enabled fixture whose dependency resolvers (`capabilityCatalog`, `permissionCatalog`, `packageCatalog`, `agentResolver`, `workflowResolver`, `integrationReadiness`) are toggled to fail dynamically after passing installation/entitlement/config checks, proving `checkReadiness` reaches dependency validation and prevents downstream execution.
+
+---
+
+## 4. Complete Changed & Added Files (Uncommitted on `test_dev`)
+
+- **Modified:**
+  - `packages/module-sdk/src/index.ts` — exports M1-04 implementation alongside preserved M1-01 `InMemoryModuleRegistry`
+  - `packages/module-sdk/README.md` — documents mandatory vs. optional registries, fail-closed `isEntitled()` vs. `hasActiveCapabilityGrant()`, structural-only `validate()`, defensive snapshots, whole-branch prerelease evaluation, canonical digest, concurrency locks, and ADR-008 Option A limits
+  - `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md` — updated `ENT-001`, `ENT-002`, `MOD-001`, `MOD-002` (`M1-04 Status = T`, not self-accepted), marked `AUTH-003`/`AUTH-004` `A` per accepted M1-03, and restored the AGY update rule requiring file paths and test identifiers in `Evidence`
+- **Added (M1-04):**
+  - `packages/module-sdk/src/semver.ts`
+  - `packages/module-sdk/src/manifest-validator.ts`
+  - `packages/module-sdk/src/catalog.ts`
+  - `packages/module-sdk/src/entitlement.ts`
+  - `packages/module-sdk/src/lifecycle.ts`
+  - `packages/module-sdk/src/extension-lifecycle.test.ts` (8 test blocks covering Blockers 1–3, Findings A–E, Final Corrective Findings 1–3, and Final Entitlement Consistency / TOCTOU single-snapshot verification)
+  - `apps/api/src/extension-manifests.test.ts` (2 integration tests covering `modules/*/module.json`, real M1-03 RBAC, M1-04 lifecycle, and `PlatformOrchestrator` zero-execution gating)
+  - `specs/reports/M1-04_IMPLEMENTATION_REPORT.md`
+
+---
+
+## 5. Exact Verification Results
+
+| Command | Exit Code | Outcome |
+|---|---:|---|
+| `pnpm build` | `0` | Built all 9 TypeScript workspace projects (`packages/*` + `apps/api`). |
+| `pnpm typecheck` | `0` | Passed strict `tsc --noEmit -p tsconfig.json` across all 9 TypeScript projects. |
+| `pnpm test` (`pnpm -r test && pnpm test:architecture`) | `0` | **15 test files, 83 tests passed, 0 failed, 0 skipped:**<br/>- `packages/core-contracts`: 4 passed<br/>- `packages/storage-ports`: 3 passed<br/>- `packages/integration-sdk`: 3 passed<br/>- `packages/agent-sdk`: 3 passed<br/>- `packages/platform-orchestrator`: 7 passed<br/>- `packages/authorization`: 30 passed (`identity.test.ts` 10, `index.test.ts` 5, `policy.test.ts` 4, `rbac.test.ts` 11)<br/>- `packages/module-sdk`: 11 passed (`index.test.ts` 3, `extension-lifecycle.test.ts` 8)<br/>- `packages/workflow-sdk`: 3 passed<br/>- `apps/api`: 16 passed (`main.test.ts` 14, `extension-manifests.test.ts` 2)<br/>- `tests/architecture.test.ts`: 3 passed |
+| `pnpm test:architecture` | `0` | **1 test file, 3 tests passed** (confirms zero product/DB/framework imports across foundation packages). |
+| `git diff --check` | `0` | Zero whitespace errors or conflict markers. |
+
+*(Environment note: `apps/api/src/main.test.ts` invokes `app.handleRequest(req, res)` directly via Node streams due to Windows sandbox loopback TCP `EACCES`; `apps/ai-service` Python tests are outside M1-04 scope and were not executed.)*
+
+---
+
+## 6. Governance, Limitations & Acceptance Gate
+
+- **No M1-01/M1-02/M1-03 regression:** All 3 foundation/auth/RBAC test suites (`core-contracts` 4, `authorization` 30, `apps/api/src/main.test.ts` 14) passed cleanly without modifying M1-01/M1-02/M1-03 behavior.
+- **ADR-008 Option A preserved:** No PostgreSQL, Redis, durable queues, external services, or new microservices were introduced; all registry/entitlement/installation/audit state and locks remain process-local and ephemeral.
+- **NIOP manifests note (deferred to M1-05/M1-10):** `modules/it-helpdesk/module.json` still fails dependency resolution (`unknown_agent_reference:it-support-agent`) because `agents/it-support-agent/agent.json` is deferred outside M1-04.
+- **Release Classification (OD-11):** **Pre-Demonstration / Development Foundation Baseline**.
+- **Scope & Git Confirmations:** M1-05 was not started; no commit, push, or merge was performed; all changes remain uncommitted in the working tree awaiting explicit owner review and acceptance. M1-04 is **not** self-accepted.
