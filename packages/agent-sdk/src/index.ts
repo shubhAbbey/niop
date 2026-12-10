@@ -1,59 +1,14 @@
-import type { AgentManifest, TenantContext } from "@niop/core-contracts";
+import type { AgentManifest } from "@niop/core-contracts";
 
 export interface AgentRegistryPort {
   register(manifest: AgentManifest): void;
   get(agentId: string): AgentManifest | undefined;
 }
 
-export interface ModelCompletionRequest {
-  readonly tenantId: string;
-  readonly modelProfileRef: string;
-  readonly promptId: string;
-  readonly promptVersion: string;
-  readonly systemInstruction: string;
-  readonly userContent: string;
-  readonly outputSchemaId: string;
-  readonly maxTokens: number;
-  readonly timeoutMs: number;
-  readonly correlationId: string;
-}
-
-export interface ModelCompletionResponse {
-  readonly providerId: string;
-  readonly modelVersion: string;
-  readonly mode: "live" | "mock";
-  readonly structuredOutput: unknown;
-  readonly inputTokens?: number;
-  readonly outputTokens?: number;
-}
-
-export interface ModelAdapterPort {
-  readonly providerId: string;
-  readonly mode: "live" | "mock";
-  complete(request: ModelCompletionRequest): Promise<ModelCompletionResponse>;
-}
-
-export interface AgentInvocationRequest {
-  readonly tenantContext: TenantContext;
-  readonly agentId: string;
-  readonly input: unknown;
-  readonly allowedToolIds: readonly string[];
-}
-
-export interface AgentInvocationResult {
-  readonly status: "completed" | "refused" | "failed";
-  readonly output?: unknown;
-  readonly proposedToolCalls?: ReadonlyArray<{ readonly toolId: string; readonly input: unknown }>;
-  readonly reasonCode?: string;
-}
-
-export interface AgentRuntimePort {
-  invoke(request: AgentInvocationRequest): Promise<AgentInvocationResult>;
-}
-
 /**
- * In-memory agent manifest registry for foundation tests and local demos.
- * Bounded agent execution, prompt/budget controls, and evaluation belong in M1-05 and M1-11.
+ * Legacy lightweight in-memory agent manifest registry preserved for M1-01 foundation tests.
+ * M1-05 governed registration, validation, prompt/model-profile verification, and bounded
+ * execution are provided by `AgentCatalogRegistry` and `BoundedAgentRuntime`.
  */
 export class InMemoryAgentRegistry implements AgentRegistryPort {
   private readonly agents = new Map<string, AgentManifest>();
@@ -72,3 +27,10 @@ export class InMemoryAgentRegistry implements AgentRegistryPort {
     return value ? structuredClone(value) : undefined;
   }
 }
+
+export * from "./semver.js";
+export * from "./prompts.js";
+export * from "./manifest-validator.js";
+export * from "./catalog.js";
+export * from "./runtime.js";
+export * from "./evaluation.js";
