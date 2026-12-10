@@ -346,6 +346,32 @@ describe("M1-05 Repository agent manifests & end-to-end RBAC + entitlement + bou
       modelAdapters: new Map([["mock-llm", mockAdapter]]),
     });
 
+    // Default boundary without extra options still requires sealed M1-02 authentication provenance.
+    const defaultBoundary = createTrustedTenantContextBoundary();
+    expect(() =>
+      defaultBoundary.issueFromAuthenticationResult({
+        authenticated: true,
+        principal: {
+          actorId: "u_emp_a",
+          subject: "sub-emp-a",
+          provider: "dev-simulator",
+          status: "active",
+          mfaStatus: "none",
+        },
+        externalIdentity: {
+          id: "ext-fake",
+          provider: "dev-simulator",
+          providerSubject: "sub-emp-a",
+          actorId: "u_emp_a",
+          tenantInstallationId: "inst-a",
+          verifiedAt: "2026-12-01T00:00:00Z",
+          status: "active",
+        },
+        tenantContext: makeCtx("u_emp_a", "tenant_a", "corr-forged"),
+        mfaStatus: "none",
+      })
+    ).toThrow("untrusted_authentication_context");
+
     // Unsealed plain object cannot bypass trusted server-derived context provenance.
     const unsealedDenied = await runtime.invoke({
       tenantContext: makeCtx("u_emp_a", "tenant_a", "corr-forged"),

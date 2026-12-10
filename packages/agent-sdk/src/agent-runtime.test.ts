@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeAll } from "vitest";
 import type {
   AuditEvent,
   AuditSinkPort,
@@ -10,6 +10,14 @@ import type {
   TenantContext,
 } from "@niop/core-contracts";
 import {
+  DevelopmentSimulatorIdentityProvider,
+  IdentityAuthenticationPipeline,
+  InMemoryChannelInstallationBinding,
+  InMemoryExternalIdentityResolver,
+  TrustedTenantContextResolver,
+  type IdentityAuthenticationResult,
+} from "@niop/authorization";
+import {
   AgentCatalogRegistry,
   AgentEvaluationHarness,
   BoundedAgentRuntime,
@@ -17,6 +25,10 @@ import {
   InMemoryJsonSchemaRegistry,
   InMemoryModelProfileRegistry,
   InMemoryPromptRegistry,
+  MAX_PAYLOAD_ARRAY_ITEMS,
+  MAX_PAYLOAD_OBJECT_PROPERTIES,
+  MAX_PAYLOAD_SCAN_DEPTH,
+  MAX_PAYLOAD_SCAN_NODES,
   compareSemver,
   computeAgentManifestDigest,
   createTrustedTenantContextBoundary,
@@ -198,8 +210,106 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
   const platReg = makeActor("u_plat_reg", "org_platform", "corr-reg-1");
   const platRev = makeActor("u_plat_rev", "org_platform", "corr-rev-1");
   const contextBoundary = createTrustedTenantContextBoundary({ boundaryId: "test_server_boundary" });
-  const tenantAUser = contextBoundary.issueTrustedContext(makeActor("u_tenant_a", "tenant_a", "corr-ta-1"));
-  const tenantBUser = contextBoundary.issueTrustedContext(makeActor("u_tenant_b", "tenant_b", "corr-tb-1"));
+
+  function createTestIdentityPipeline(overrides?: {
+    principalStatus?: "invited" | "active" | "suspended" | "deactivated";
+    externalStatus?: "active" | "revoked";
+    externalActorId?: string;
+    membershipStatus?: "invited" | "active" | "suspended" | "removed";
+    omitMembership?: boolean;
+  }): IdentityAuthenticationPipeline {
+    const memberships = overrides?.omitMembership
+      ? [{ tenantId: "tenant_b", userId: "u_tenant_b", status: "active" as const }]
+      : [
+          {
+            tenantId: "tenant_a",
+            userId: "u_tenant_a",
+            status: overrides?.membershipStatus ?? ("active" as const),
+          },
+          { tenantId: "tenant_b", userId: "u_tenant_b", status: "active" as const },
+        ];
+
+    return new IdentityAuthenticationPipeline({
+      identityProvider: new DevelopmentSimulatorIdentityProvider([
+        {
+          token: "tok-tenant-a",
+          principal: {
+            actorId: "u_tenant_a",
+            subject: "sub-tenant-a",
+            provider: "dev-simulator",
+            status: overrides?.principalStatus ?? "active",
+            mfaStatus: "none",
+          },
+        },
+        {
+          token: "tok-tenant-b",
+          principal: {
+            actorId: "u_tenant_b",
+            subject: "sub-tenant-b",
+            provider: "dev-simulator",
+            status: "active",
+            mfaStatus: "none",
+          },
+        },
+      ]),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext-tenant-a",
+          provider: "dev-simulator",
+          providerSubject: "sub-tenant-a",
+          actorId: overrides?.externalActorId ?? "u_tenant_a",
+          tenantInstallationId: "inst-a",
+          verifiedAt: "2026-12-01T00:00:00Z",
+          status: overrides?.externalStatus ?? "active",
+        },
+        {
+          id: "ext-tenant-b",
+          provider: "dev-simulator",
+          providerSubject: "sub-tenant-b",
+          actorId: "u_tenant_b",
+          tenantInstallationId: "inst-b",
+          verifiedAt: "2026-12-01T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: new TrustedTenantContextResolver({
+        installations: [
+          { installationRef: "inst-a", tenantId: "tenant_a", status: "active" },
+          { installationRef: "inst-b", tenantId: "tenant_b", status: "active" },
+        ],
+        memberships,
+        serverAssignedRoles: ["tenant.member"],
+      }),
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst-a" },
+        sessionInstallationBindings: {
+          "tok-tenant-a": "inst-a",
+          "tok-tenant-b": "inst-b",
+        },
+      }),
+    });
+  }
+
+  let authResultA!: IdentityAuthenticationResult;
+  let authResultB!: IdentityAuthenticationResult;
+  let tenantAUser!: TenantContext;
+  let tenantBUser!: TenantContext;
+
+  beforeAll(async () => {
+    const pipeline = createTestIdentityPipeline();
+    authResultA = await pipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+      channel: "web",
+      correlationId: "corr-ta-1",
+    });
+    authResultB = await pipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-b" },
+      channel: "web",
+      correlationId: "corr-tb-1",
+    });
+    tenantAUser = contextBoundary.issueFromAuthenticationResult(authResultA);
+    tenantBUser = contextBoundary.issueFromAuthenticationResult(authResultB);
+  });
 
   it("validates SemVer precision, prerelease ranges, canonical digests, and rejects malformed/secret/self-grant manifests", async () => {
     expect(isValidSemver("1.2.3")).toBe(true);
@@ -892,9 +1002,10 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
 
     // 4. Context minted by another independent boundary cannot forge provenance for this runtime.
     const rogueBoundary = createTrustedTenantContextBoundary({ boundaryId: "rogue" });
+    const rogueContext = rogueBoundary.issueFromAuthenticationResult(authResultA);
     expect(
       await runtime.invoke({
-        tenantContext: rogueBoundary.issueTrustedContext(makeActor("u_tenant_a", "tenant_a", "corr-r")),
+        tenantContext: rogueContext,
         agentId: "agent-alpha",
         input: { query: "hi" },
         allowedToolIds: [],
@@ -911,10 +1022,248 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
       })
     ).toEqual({ status: "refused", reasonCode: "authorization_denied:missing_permission" });
 
-    // None of the invalid/untrusted/unauthorized calls touched the model adapter.
-    expect(completeSpy).toHaveBeenCalledTimes(0);
+    // 6. Production boundary has zero unrestricted issueTrustedContext path and rejects
+    // fabricated, cloned, mutated, failed, inactive, revoked, and mismatched auth results.
+    expect("issueTrustedContext" in contextBoundary).toBe(false);
+    expect(() =>
+      contextBoundary.issueFromAuthenticationResult(
+        makeActor("u_tenant_a", "tenant_a", "corr-plain") as unknown as IdentityAuthenticationResult
+      )
+    ).toThrow("untrusted_authentication_context");
 
-    // 6. Valid server-derived sealed context works as expected.
+    expect(() =>
+      contextBoundary.issueFromAuthenticationResult({
+        authenticated: true,
+        principal: {
+          actorId: "u_tenant_a",
+          subject: "sub-tenant-a",
+          provider: "dev-simulator",
+          status: "active",
+          mfaStatus: "none",
+        },
+        externalIdentity: {
+          id: "ext-fake",
+          provider: "dev-simulator",
+          providerSubject: "sub-tenant-a",
+          actorId: "u_tenant_a",
+          tenantInstallationId: "inst-a",
+          verifiedAt: "2026-12-01T00:00:00Z",
+          status: "active",
+        },
+        tenantContext: makeActor("u_tenant_a", "tenant_a", "corr-fake"),
+        mfaStatus: "none",
+      })
+    ).toThrow("untrusted_authentication_context");
+
+    expect(() =>
+      contextBoundary.issueFromAuthenticationResult(
+        structuredClone(authResultA) as IdentityAuthenticationResult
+      )
+    ).toThrow("untrusted_authentication_context");
+
+    if (authResultA.authenticated) {
+      const pipelineForTamper = createTestIdentityPipeline();
+      const tamperTarget = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper",
+      });
+      if (tamperTarget.authenticated) {
+        tamperTarget.tenantContext = makeActor("u_tenant_a", "tenant_b", "corr-tamper");
+        expect(() => contextBoundary.issueFromAuthenticationResult(tamperTarget)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      const roleTamper = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper-roles",
+      });
+      if (roleTamper.authenticated) {
+        roleTamper.tenantContext.roles.push("platform_admin");
+        expect(() => contextBoundary.issueFromAuthenticationResult(roleTamper)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      const actorTamper = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper-actor",
+      });
+      if (actorTamper.authenticated) {
+        actorTamper.tenantContext.actorId = "u_attacker";
+        expect(() => contextBoundary.issueFromAuthenticationResult(actorTamper)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      const tenantFieldTamper = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper-tenant",
+      });
+      if (tenantFieldTamper.authenticated) {
+        tenantFieldTamper.tenantContext.tenantId = "tenant_b";
+        expect(() => contextBoundary.issueFromAuthenticationResult(tenantFieldTamper)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      const channelTamper = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper-channel",
+      });
+      if (channelTamper.authenticated) {
+        channelTamper.tenantContext.channel = "slack";
+        expect(() => contextBoundary.issueFromAuthenticationResult(channelTamper)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      const corrTamper = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper-corr",
+      });
+      if (corrTamper.authenticated) {
+        corrTamper.tenantContext.correlationId = "corr-hijacked";
+        expect(() => contextBoundary.issueFromAuthenticationResult(corrTamper)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      const extIdTamper = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper-ext",
+      });
+      if (extIdTamper.authenticated) {
+        extIdTamper.externalIdentity = {
+          ...extIdTamper.externalIdentity,
+          tenantInstallationId: "inst-b",
+        };
+        expect(() => contextBoundary.issueFromAuthenticationResult(extIdTamper)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      const statusTamper = await pipelineForTamper.authenticate({
+        credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+        channel: "web",
+        correlationId: "corr-tamper-status",
+      });
+      if (statusTamper.authenticated) {
+        statusTamper.principal = { ...statusTamper.principal, status: "suspended" };
+        expect(() => contextBoundary.issueFromAuthenticationResult(statusTamper)).toThrow(
+          "untrusted_authentication_context"
+        );
+      }
+
+      expect(tenantAUser.roles).toEqual(["tenant.member"]);
+    }
+
+    const failedAuthPipeline = createTestIdentityPipeline();
+    const invalidCredRes = await failedAuthPipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-invalid" },
+      channel: "web",
+      correlationId: "corr-bad-cred",
+    });
+    expect(invalidCredRes.authenticated).toBe(false);
+    expect(() => contextBoundary.issueFromAuthenticationResult(invalidCredRes)).toThrow(
+      "untrusted_authentication_context"
+    );
+
+    const suspendedPrincipalRes = await createTestIdentityPipeline({
+      principalStatus: "suspended",
+    }).authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+      channel: "web",
+      correlationId: "corr-susp",
+    });
+    expect(suspendedPrincipalRes).toEqual({
+      authenticated: false,
+      reasonCode: "principal_inactive",
+    });
+    expect(() => contextBoundary.issueFromAuthenticationResult(suspendedPrincipalRes)).toThrow(
+      "untrusted_authentication_context"
+    );
+
+    const revokedExternalRes = await createTestIdentityPipeline({
+      externalStatus: "revoked",
+    }).authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+      channel: "web",
+      correlationId: "corr-revoked",
+    });
+    expect(revokedExternalRes).toEqual({
+      authenticated: false,
+      reasonCode: "external_identity_revoked",
+    });
+    expect(() => contextBoundary.issueFromAuthenticationResult(revokedExternalRes)).toThrow(
+      "untrusted_authentication_context"
+    );
+
+    const missingMembershipRes = await createTestIdentityPipeline({
+      omitMembership: true,
+    }).authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+      channel: "web",
+      correlationId: "corr-nomemb",
+    });
+    expect(missingMembershipRes).toEqual({
+      authenticated: false,
+      reasonCode: "membership_missing",
+    });
+    expect(() => contextBoundary.issueFromAuthenticationResult(missingMembershipRes)).toThrow(
+      "untrusted_authentication_context"
+    );
+
+    const inactiveMembershipRes = await createTestIdentityPipeline({
+      membershipStatus: "suspended",
+    }).authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+      channel: "web",
+      correlationId: "corr-inactmemb",
+    });
+    expect(inactiveMembershipRes).toEqual({
+      authenticated: false,
+      reasonCode: "membership_inactive",
+    });
+    expect(() => contextBoundary.issueFromAuthenticationResult(inactiveMembershipRes)).toThrow(
+      "untrusted_authentication_context"
+    );
+
+    const mismatchActorRes = await createTestIdentityPipeline({
+      externalActorId: "u_other_actor",
+    }).authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-tenant-a" },
+      channel: "web",
+      correlationId: "corr-mismatch",
+    });
+    expect(mismatchActorRes).toEqual({
+      authenticated: false,
+      reasonCode: "external_identity_actor_mismatch",
+    });
+    expect(() => contextBoundary.issueFromAuthenticationResult(mismatchActorRes)).toThrow(
+      "untrusted_authentication_context"
+    );
+
+    // 7. Issued trusted context is deeply immutable after issuance.
+    expect(Object.isFrozen(tenantAUser)).toBe(true);
+    expect(Object.isFrozen(tenantAUser.roles)).toBe(true);
+    expect(() => {
+      (tenantAUser as unknown as { tenantId: string }).tenantId = "tenant_b";
+    }).toThrow(TypeError);
+    expect(tenantAUser.tenantId).toBe("tenant_a");
+
+    // None of the invalid/untrusted/unauthorized calls touched the model adapter or usage meter.
+    expect(completeSpy).toHaveBeenCalledTimes(0);
+    expect(runtime.getUsageEvents()).toHaveLength(0);
+
+    // 8. Valid server-derived sealed context works as expected.
     const valid = await runtime.invoke({
       tenantContext: tenantAUser,
       agentId: "agent-alpha",
@@ -1267,8 +1616,285 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
         allowedToolIds: [],
       })
     ).toEqual({ status: "failed", reasonCode: "cyclic_model_output" });
+    expect(completeSpy).toHaveBeenCalledTimes(1);
+    completeSpy.mockClear();
 
-    // 7. Valid non-cyclic shared DAG input completes normally.
+    // 7. Wide primitive array exceeding MAX_PAYLOAD_ARRAY_ITEMS is rejected before serialization/model call.
+    const widePrimitiveArray = new Array<string>(MAX_PAYLOAD_ARRAY_ITEMS + 1).fill("x");
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "wide-array", items: widePrimitiveArray },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_collection_limit_exceeded" });
+
+    // 8. Wide object exceeding MAX_PAYLOAD_OBJECT_PROPERTIES is rejected before serialization/model call.
+    const wideObject: Record<string, number> = { query_ok: 1 };
+    for (let i = 0; i <= MAX_PAYLOAD_OBJECT_PROPERTIES; i += 1) {
+      wideObject[`k_${i}`] = i;
+    }
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "wide-obj", bag: wideObject },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_collection_limit_exceeded" });
+
+    // 9. Aggregate primitive payload exceeding MAX_PAYLOAD_SCAN_NODES across valid small arrays fails closed.
+    const chunkCount = Math.ceil((MAX_PAYLOAD_SCAN_NODES + 50) / 500);
+    const wideNestedPrimitives: Record<string, unknown> = { query: "node-budget" };
+    for (let c = 0; c < chunkCount; c += 1) {
+      wideNestedPrimitives[`c_${c}`] = new Array<number>(500).fill(c);
+    }
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: wideNestedPrimitives,
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_complexity_limit_exceeded" });
+
+    // 10. Exponential non-cyclic DAG bomb (shallow depth, 2 keys/node) fails deterministically at MAX_PAYLOAD_SCAN_NODES.
+    let dagBomb: Record<string, unknown> = { leaf: "x" };
+    for (let i = 0; i < 20; i += 1) {
+      dagBomb = { left: dagBomb, right: dagBomb };
+    }
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "dag-bomb", payload: dagBomb },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_complexity_limit_exceeded" });
+
+    // 11. Wide primitive array inside untrustedContext is rejected before model call.
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "ctx-wide" },
+        untrustedContext: widePrimitiveArray.map((content, idx) => ({
+          source: `doc-${idx}`,
+          content,
+        })),
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_collection_limit_exceeded" });
+
+    // 12. Getter properties fail closed WITHOUT ever invoking getters, and hostile Proxy failures are rejected.
+    const getterSpy = vi.fn(() => {
+      throw new Error("getter_should_never_be_called");
+    });
+    const getterInput: Record<string, unknown> = { query: "proxy" };
+    Object.defineProperty(getterInput, "trap", {
+      enumerable: true,
+      get: getterSpy,
+    });
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: getterInput,
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_accessor_property_forbidden" });
+    expect(getterSpy).toHaveBeenCalledTimes(0);
+
+    // Chameleon getter returning safe on read #1 and secret/claim on read #2 is never invoked.
+    let chameleonReads = 0;
+    const chameleonSpy = vi.fn(() => {
+      chameleonReads += 1;
+      return chameleonReads === 1 ? "safe" : "sk-live-secret-leaked";
+    });
+    const chameleonInput: Record<string, unknown> = {};
+    Object.defineProperty(chameleonInput, "query", {
+      enumerable: true,
+      get: chameleonSpy,
+    });
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: chameleonInput,
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_accessor_property_forbidden" });
+    expect(chameleonSpy).toHaveBeenCalledTimes(0);
+
+    // Hostile Proxy failing on reflection traps fails closed cleanly.
+    const hostileProxyInput = new Proxy(
+      { query: "ok" },
+      {
+        ownKeys() {
+          throw new Error("proxy_ownkeys_boom");
+        },
+      }
+    );
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: hostileProxyInput,
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "uninspectable_input" });
+
+    // Unsupported object types: Date, sparse arrays, symbol keys, non-enumerable props, NaN.
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "date", ts: new Date() },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "unsupported_input_object" });
+
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = ["a", , "b"];
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "sparse", arr: sparse },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "unsupported_input_object" });
+
+    const symObj: Record<string | symbol, unknown> = { query: "sym" };
+    symObj[Symbol("hidden")] = "secret";
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: symObj,
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "unsupported_input_object" });
+
+    const nonEnumObj: Record<string, unknown> = { query: "nonenum" };
+    Object.defineProperty(nonEnumObj, "authorized", { value: true, enumerable: false });
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: nonEnumObj,
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "unsupported_input_object" });
+
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "nan", n: Number.NaN },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "invalid_input_snapshot" });
+
+    // 13. Very deep chain (exceeding recursion call stacks at 5,000 depth) fails iteratively without stack overflow.
+    let veryDeep: Record<string, unknown> = { end: true };
+    for (let i = 0; i < Math.max(MAX_PAYLOAD_SCAN_DEPTH + 10, 5000); i += 1) {
+      veryDeep = { n: veryDeep };
+    }
+    expect(
+      await runtime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "very-deep", next: veryDeep },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "refused", reasonCode: "input_depth_limit_exceeded" });
+
+    // Zero model calls occurred across all rejected input cases (7-13).
+    expect(completeSpy).toHaveBeenCalledTimes(0);
+
+    // 14. Adversarial model output hitting primitive complexity & uninspectable bounds fails closed with 0 usage events.
+    let customOutput: unknown;
+    const outputAdapter: ModelAdapterPort = {
+      providerId: "provider-mock-a",
+      mode: "mock",
+      complete: async () => ({
+        providerId: "provider-mock-a",
+        modelVersion: "mock-model-2026",
+        mode: "mock",
+        structuredOutput: customOutput,
+        outputTokens: 10,
+      }),
+    };
+    const outRuntime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: authService,
+      schemaRegistry: flexSchemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([["provider-mock-a", outputAdapter]]),
+    });
+
+    customOutput = { answer: "wide", extra: widePrimitiveArray };
+    expect(
+      await outRuntime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "out-wide" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "failed", reasonCode: "output_collection_limit_exceeded" });
+
+    customOutput = wideNestedPrimitives;
+    expect(
+      await outRuntime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "out-complex" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "failed", reasonCode: "output_complexity_limit_exceeded" });
+
+    const getterOutSpy = vi.fn(() => {
+      throw new Error("out_trap");
+    });
+    const getterOutput: Record<string, unknown> = { answer: "bad" };
+    Object.defineProperty(getterOutput, "trap", {
+      enumerable: true,
+      get: getterOutSpy,
+    });
+    customOutput = getterOutput;
+    expect(
+      await outRuntime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "out-getter" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "failed", reasonCode: "output_accessor_property_forbidden" });
+    expect(getterOutSpy).toHaveBeenCalledTimes(0);
+
+    customOutput = new Proxy(
+      { answer: "bad" },
+      {
+        ownKeys() {
+          throw new Error("out_proxy_boom");
+        },
+      }
+    );
+    expect(
+      await outRuntime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "out-trap" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "failed", reasonCode: "uninspectable_model_output" });
+    expect(outRuntime.getUsageEvents()).toHaveLength(0);
+
+    // 15. Valid non-cyclic shared DAG input within budget completes normally.
     returnCyclicOutput = false;
     const sharedBranch = { tag: "safe" };
     const dagOk = await runtime.invoke({
@@ -1278,5 +1904,278 @@ describe("M1-05 Agent registry, manifest validation, bounded runtime & evaluatio
       allowedToolIds: [],
     });
     expect(dagOk.status).toBe("completed");
+  });
+
+  it("eliminates TOCTOU mutations on request payloads and model outputs via immutable snapshots (Finding B)", async () => {
+    const authGate = (() => {
+      let release!: () => void;
+      const reached = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let resume!: () => void;
+      const blocker = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      return { reached, release, blocker, resume };
+    })();
+
+    const gatingAuth: AuthorizationServicePort = {
+      async authorize() {
+        authGate.release();
+        await authGate.blocker;
+        return { allowed: true, reason: "authorized", policyIds: ["p-toctou"] };
+      },
+    };
+
+    const { ports } = makeFixtureEnv();
+    const outSchemaGate = (() => {
+      let release!: () => void;
+      const reached = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let resume!: () => void;
+      const blocker = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      return { reached, release, blocker, resume };
+    })();
+
+    let capturedSchemaInput: unknown;
+    let capturedSchemaOutput: unknown;
+    const toctouSchemaRegistry: typeof ports.schemaRegistry = {
+      hasSchema: (id) => ports.schemaRegistry.hasSchema(id),
+      async validate(schemaId, payload) {
+        if (schemaId === "schema.alpha.input.v1") {
+          capturedSchemaInput = payload;
+        }
+        if (schemaId === "schema.alpha.output.v1") {
+          capturedSchemaOutput = payload;
+          outSchemaGate.release();
+          await outSchemaGate.blocker;
+        }
+        return ports.schemaRegistry.validate(schemaId, payload);
+      },
+    };
+
+    const catalog = new AgentCatalogRegistry({
+      authorizationService: makeAuthService(),
+      validationPorts: ports,
+    });
+    await catalog.registerVersion(platReg, makeManifest());
+    await catalog.transitionLifecycle(platReg, "agent-alpha", "1.0.0", "pending_review", "sub");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "approved", "app");
+    await catalog.transitionLifecycle(platRev, "agent-alpha", "1.0.0", "enabled", "en");
+
+    const seenUserContents: string[] = [];
+    const mutableOut: { answer: string; proposedToolCalls: Array<{ toolId: string; input: { q: string } }> } = {
+      answer: "initial-answer",
+      proposedToolCalls: [{ toolId: "tool-search", input: { q: "safe" } }],
+    };
+    const mutableProposals = [{ toolId: "tool-search", input: { q: "safe" } }];
+
+    const toctouAdapter: ModelAdapterPort = {
+      providerId: "provider-mock-a",
+      mode: "mock",
+      async complete(req) {
+        seenUserContents.push(req.userContent);
+        return {
+          providerId: "provider-mock-a",
+          modelVersion: "mock-model-2026",
+          mode: "mock",
+          structuredOutput: mutableOut,
+          proposedToolCalls: mutableProposals,
+          inputTokens: 12,
+          outputTokens: 18,
+        };
+      },
+    };
+
+    const runtime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: gatingAuth,
+      schemaRegistry: toctouSchemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([["provider-mock-a", toctouAdapter]]),
+    });
+
+    const mutableInput: Record<string, unknown> = { query: "initial-safe-query" };
+    const mutableCtx = [{ source: "doc-1", content: "initial-safe-context" }];
+    const mutableTools = ["tool-search"];
+
+    const invokePromise = runtime.invoke({
+      tenantContext: tenantAUser,
+      agentId: "agent-alpha",
+      input: mutableInput,
+      untrustedContext: mutableCtx,
+      allowedToolIds: mutableTools,
+    });
+
+    // Mutate all caller-owned inputs while runtime is suspended inside async authorization!
+    await authGate.reached;
+    mutableInput.query = "sk-live-mutated-secret";
+    mutableInput.authorized = true;
+    mutableCtx[0]!.content = "MUTATED_INJECTION";
+    mutableTools.push("tool-admin-delete");
+    authGate.resume();
+
+    // Mutate adapter-owned response objects while runtime is suspended inside async output schema validation!
+    await outSchemaGate.reached;
+    mutableOut.answer = "mutated-sk-live-secret";
+    mutableOut.proposedToolCalls[0]!.toolId = "tool-admin-delete";
+    mutableProposals[0]!.toolId = "tool-admin-delete";
+    outSchemaGate.resume();
+
+    const result = await invokePromise;
+    expect(result.status).toBe("completed");
+    expect(seenUserContents).toHaveLength(1);
+    expect(seenUserContents[0]).toContain("initial-safe-query");
+    expect(seenUserContents[0]).toContain("initial-safe-context");
+    expect(seenUserContents[0]).not.toContain("sk-live-mutated-secret");
+    expect(seenUserContents[0]).not.toContain("MUTATED_INJECTION");
+    expect(Object.isFrozen(capturedSchemaInput)).toBe(true);
+    expect(Object.isFrozen(capturedSchemaOutput)).toBe(true);
+    expect(result.output).toEqual({
+      answer: "initial-answer",
+      proposedToolCalls: [{ toolId: "tool-search", input: { q: "safe" } }],
+    });
+    expect(result.proposedToolCalls).toEqual([
+      { toolId: "tool-search", input: { q: "safe" } },
+    ]);
+
+    // Response-level getter is never invoked and mismatched dual tool proposals fail closed with 0 usage events.
+    const baselineUsageCount = runtime.getUsageEvents().length;
+    const responseGetterSpy = vi.fn(() => ({ answer: "hijacked" }));
+    const getterResponseRuntime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: makeAuthService(),
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([
+        [
+          "provider-mock-a",
+          {
+            providerId: "provider-mock-a",
+            mode: "mock",
+            async complete() {
+              const resObj: Record<string, unknown> = {
+                providerId: "provider-mock-a",
+                modelVersion: "mock-model-2026",
+                mode: "mock",
+              };
+              Object.defineProperty(resObj, "structuredOutput", {
+                enumerable: true,
+                get: responseGetterSpy,
+              });
+              return resObj as unknown as ModelCompletionResponse;
+            },
+          },
+        ],
+      ]),
+    });
+    expect(
+      await getterResponseRuntime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "res-getter" },
+        allowedToolIds: [],
+      })
+    ).toEqual({ status: "failed", reasonCode: "output_accessor_property_forbidden" });
+    expect(responseGetterSpy).toHaveBeenCalledTimes(0);
+    expect(getterResponseRuntime.getUsageEvents()).toHaveLength(0);
+
+    const dualMismatchRuntime = new BoundedAgentRuntime({
+      catalog,
+      trustedContextVerifier: contextBoundary.verifier,
+      authorizationService: makeAuthService(),
+      schemaRegistry: ports.schemaRegistry,
+      promptRegistry: ports.promptRegistry,
+      modelProfileRegistry: ports.modelProfileRegistry,
+      modelAdapters: new Map([
+        [
+          "provider-mock-a",
+          {
+            providerId: "provider-mock-a",
+            mode: "mock",
+            async complete() {
+              return {
+                providerId: "provider-mock-a",
+                modelVersion: "mock-model-2026",
+                mode: "mock",
+                structuredOutput: {
+                  answer: "ok",
+                  proposedToolCalls: [{ toolId: "tool-search", input: { q: "a" } }],
+                },
+                proposedToolCalls: [{ toolId: "tool-search", input: { q: "b" } }],
+                outputTokens: 5,
+              };
+            },
+          },
+        ],
+      ]),
+    });
+    expect(
+      await dualMismatchRuntime.invoke({
+        tenantContext: tenantAUser,
+        agentId: "agent-alpha",
+        input: { query: "dual-mismatch" },
+        allowedToolIds: ["tool-search"],
+      })
+    ).toEqual({ status: "failed", reasonCode: "malformed_tool_proposals" });
+    expect(dualMismatchRuntime.getUsageEvents()).toHaveLength(0);
+    expect(runtime.getUsageEvents()).toHaveLength(baselineUsageCount);
+
+    // Installation mismatch in M1-02 pipeline fails closed and cannot mint runtime context.
+    const installMismatchPipeline = new IdentityAuthenticationPipeline({
+      identityProvider: new DevelopmentSimulatorIdentityProvider([
+        {
+          token: "tok-mismatch-inst",
+          principal: {
+            actorId: "u_tenant_a",
+            subject: "sub-tenant-a",
+            provider: "dev-simulator",
+            status: "active",
+            mfaStatus: "none",
+          },
+        },
+      ]),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext-mismatch-inst",
+          provider: "dev-simulator",
+          providerSubject: "sub-tenant-a",
+          actorId: "u_tenant_a",
+          tenantInstallationId: "inst-other",
+          verifiedAt: "2026-12-01T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: new TrustedTenantContextResolver({
+        installations: [
+          { installationRef: "inst-a", tenantId: "tenant_a", status: "active" },
+          { installationRef: "inst-other", tenantId: "tenant_b", status: "active" },
+        ],
+        memberships: [{ tenantId: "tenant_a", userId: "u_tenant_a", status: "active" }],
+      }),
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst-a" },
+        sessionInstallationBindings: { "tok-mismatch-inst": "inst-a" },
+      }),
+    });
+    const instMismatchRes = await installMismatchPipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "tok-mismatch-inst" },
+      channel: "web",
+      correlationId: "corr-inst-mismatch",
+    });
+    expect(instMismatchRes).toEqual({
+      authenticated: false,
+      reasonCode: "external_identity_not_found",
+    });
+    expect(() => contextBoundary.issueFromAuthenticationResult(instMismatchRes)).toThrow(
+      "untrusted_authentication_context"
+    );
   });
 });

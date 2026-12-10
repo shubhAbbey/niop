@@ -24,14 +24,31 @@ import {
 interface VerifiedAuthenticationSnapshot {
   readonly actorId: Identifier;
   readonly tenantId: Identifier;
+  readonly roles: readonly string[];
   readonly channel: string;
   readonly correlationId: Identifier;
   readonly provider: string;
   readonly subject: string;
+  readonly externalIdentityId: Identifier;
+  readonly tenantInstallationId: Identifier;
+  readonly mfaStatus: MfaAssuranceStatus;
+}
+
+export interface VerifiedRuntimeTenantContext {
+  readonly tenantContext: TenantContext;
+  readonly provider: string;
+  readonly subject: string;
+  readonly externalIdentityId: Identifier;
+  readonly tenantInstallationId: Identifier;
+  readonly mfaStatus: MfaAssuranceStatus;
 }
 
 const verifiedAuthenticationResults = new WeakMap<object, VerifiedAuthenticationSnapshot>();
 const mintAssignRoleActorContext = claimVerifiedAssignRoleActorRegistrar();
+
+function isNonEmptyTrimmedString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
 
 function sealVerifiedAuthenticationResult(
   result: Extract<IdentityAuthenticationResult, { authenticated: true }>
@@ -39,10 +56,21 @@ function sealVerifiedAuthenticationResult(
   if (
     result.principal.status !== "active" ||
     result.externalIdentity.status !== "active" ||
-    !result.principal.actorId.trim() ||
-    !result.tenantContext.actorId.trim() ||
+    !isNonEmptyTrimmedString(result.principal.actorId) ||
+    !isNonEmptyTrimmedString(result.principal.provider) ||
+    !isNonEmptyTrimmedString(result.principal.subject) ||
+    !isNonEmptyTrimmedString(result.externalIdentity.id) ||
+    result.externalIdentity.actorId !== result.principal.actorId ||
+    result.externalIdentity.provider !== result.principal.provider ||
+    result.externalIdentity.providerSubject !== result.principal.subject ||
+    !isNonEmptyTrimmedString(result.externalIdentity.tenantInstallationId) ||
+    !isNonEmptyTrimmedString(result.tenantContext.actorId) ||
     result.tenantContext.actorId !== result.principal.actorId ||
-    !result.tenantContext.tenantId.trim()
+    !isNonEmptyTrimmedString(result.tenantContext.tenantId) ||
+    !isNonEmptyTrimmedString(result.tenantContext.channel) ||
+    !isNonEmptyTrimmedString(result.tenantContext.correlationId) ||
+    !Array.isArray(result.tenantContext.roles) ||
+    result.tenantContext.roles.some((r) => !isNonEmptyTrimmedString(r) || r !== r.trim())
   ) {
     throw new Error("untrusted_authentication_context");
   }
@@ -52,10 +80,14 @@ function sealVerifiedAuthenticationResult(
     Object.freeze({
       actorId: result.tenantContext.actorId,
       tenantId: result.tenantContext.tenantId,
+      roles: Object.freeze([...result.tenantContext.roles]),
       channel: result.tenantContext.channel,
       correlationId: result.tenantContext.correlationId,
       provider: result.principal.provider,
       subject: result.principal.subject,
+      externalIdentityId: result.externalIdentity.id,
+      tenantInstallationId: result.externalIdentity.tenantInstallationId,
+      mfaStatus: result.mfaStatus,
     })
   );
 }
@@ -690,5 +722,76 @@ export function deriveAssignRoleActorContext(
     tenantId: snapshot.tenantId,
     channel: snapshot.channel,
     correlationId: snapshot.correlationId,
+  });
+}
+
+/**
+ * Derives an immutable, complete runtime TenantContext strictly from the sealed
+ * M1-02 authentication snapshot stored in the module-private WeakMap. Fails closed
+ * if the result is unsealed or if any caller-visible authentication, principal,
+ * external-identity, or tenant-context field was mutated post-authentication.
+ */
+export function deriveVerifiedTenantContext(
+  authResult: IdentityAuthenticationResult
+): VerifiedRuntimeTenantContext {
+  if (
+    typeof authResult !== "object" ||
+    authResult === null ||
+    !verifiedAuthenticationResults.has(authResult) ||
+    authResult.authenticated !== true
+  ) {
+    throw new Error("untrusted_authentication_context");
+  }
+
+  const snapshot = verifiedAuthenticationResults.get(authResult);
+  if (!snapshot) {
+    throw new Error("untrusted_authentication_context");
+  }
+
+  const { principal, externalIdentity, tenantContext, mfaStatus } = authResult;
+  if (
+    typeof principal !== "object" ||
+    principal === null ||
+    principal.status !== "active" ||
+    principal.actorId !== snapshot.actorId ||
+    principal.provider !== snapshot.provider ||
+    principal.subject !== snapshot.subject ||
+    typeof externalIdentity !== "object" ||
+    externalIdentity === null ||
+    externalIdentity.status !== "active" ||
+    externalIdentity.id !== snapshot.externalIdentityId ||
+    externalIdentity.actorId !== snapshot.actorId ||
+    externalIdentity.provider !== snapshot.provider ||
+    externalIdentity.providerSubject !== snapshot.subject ||
+    externalIdentity.tenantInstallationId !== snapshot.tenantInstallationId ||
+    typeof tenantContext !== "object" ||
+    tenantContext === null ||
+    tenantContext.tenantId !== snapshot.tenantId ||
+    tenantContext.actorId !== snapshot.actorId ||
+    tenantContext.channel !== snapshot.channel ||
+    tenantContext.correlationId !== snapshot.correlationId ||
+    !Array.isArray(tenantContext.roles) ||
+    tenantContext.roles.length !== snapshot.roles.length ||
+    tenantContext.roles.some((role, idx) => role !== snapshot.roles[idx]) ||
+    mfaStatus !== snapshot.mfaStatus
+  ) {
+    throw new Error("untrusted_authentication_context");
+  }
+
+  const immutableContext: TenantContext = Object.freeze({
+    tenantId: snapshot.tenantId,
+    actorId: snapshot.actorId,
+    roles: Object.freeze([...snapshot.roles]) as string[],
+    channel: snapshot.channel,
+    correlationId: snapshot.correlationId,
+  });
+
+  return Object.freeze({
+    tenantContext: immutableContext,
+    provider: snapshot.provider,
+    subject: snapshot.subject,
+    externalIdentityId: snapshot.externalIdentityId,
+    tenantInstallationId: snapshot.tenantInstallationId,
+    mfaStatus: snapshot.mfaStatus,
   });
 }

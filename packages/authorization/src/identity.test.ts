@@ -9,6 +9,7 @@ import {
   InMemorySessionManager,
   ProviderNeutralIdentityProvider,
   TrustedTenantContextResolver,
+  deriveVerifiedTenantContext,
   type CredentialVerifierPort,
   type DetailedTenantContextResolverPort,
   type IdentityPipelinePorts,
@@ -533,5 +534,60 @@ describe("M1-02 Identity, External Identity, Session, MFA, and Tenant Context", 
         correlationId: "corr-custom",
       });
     }
+  });
+
+  it("seals complete immutable runtime context inside WeakMap snapshot and rejects post-auth mutations", async () => {
+    const pipeline = new IdentityAuthenticationPipeline({
+      identityProvider: makeNeutralProvider(),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext_1",
+          provider: "oidc-neutral",
+          providerSubject: "oidc-sub-alice",
+          actorId: "u_alice",
+          tenantInstallationId: "inst_acme",
+          verifiedAt: "2026-12-09T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: new TrustedTenantContextResolver({
+        installations: [{ installationRef: "inst_acme", tenantId: "tenant_acme", status: "active" }],
+        memberships: [{ tenantId: "tenant_acme", userId: "u_alice", status: "active" }],
+        serverAssignedRoles: ["analyst", "operator"],
+      }),
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst_acme" },
+      }),
+    });
+
+    const verifiedRes = await pipeline.authenticate({
+      credential: { mode: "bearer_token", tokenOrRef: "valid-oidc-token" },
+      channel: "web",
+      correlationId: "corr-sealed-1",
+    });
+    expect(verifiedRes.authenticated).toBe(true);
+    if (!verifiedRes.authenticated) return;
+
+    const derived = deriveVerifiedTenantContext(verifiedRes);
+    expect(derived.tenantContext).toEqual({
+      tenantId: "tenant_acme",
+      actorId: "u_alice",
+      roles: ["analyst", "operator"],
+      channel: "web",
+      correlationId: "corr-sealed-1",
+    });
+    expect(derived.tenantInstallationId).toBe("inst_acme");
+    expect(Object.isFrozen(derived)).toBe(true);
+    expect(Object.isFrozen(derived.tenantContext)).toBe(true);
+    expect(Object.isFrozen(derived.tenantContext.roles)).toBe(true);
+
+    // Clone/unsealed result fails closed.
+    expect(() => deriveVerifiedTenantContext(structuredClone(verifiedRes))).toThrow(
+      "untrusted_authentication_context"
+    );
+
+    // Any post-authentication mutation fails closed.
+    verifiedRes.tenantContext.roles.push("platform_admin");
+    expect(() => deriveVerifiedTenantContext(verifiedRes)).toThrow("untrusted_authentication_context");
   });
 });

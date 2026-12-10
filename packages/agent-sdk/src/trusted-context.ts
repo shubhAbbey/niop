@@ -1,4 +1,9 @@
 import type { Identifier, TenantContext } from "@niop/core-contracts";
+import {
+  deriveAssignRoleActorContext,
+  deriveVerifiedTenantContext,
+  type IdentityAuthenticationResult,
+} from "@niop/authorization";
 
 export interface VerifiedTenantInvocationSnapshot {
   readonly tenantId: Identifier;
@@ -13,88 +18,46 @@ export interface TrustedTenantContextVerifier {
   verify(context: unknown): VerifiedTenantInvocationSnapshot | undefined;
 }
 
-export interface AuthenticatableIdentityOutcome {
-  readonly authenticated: boolean;
-  readonly principal?: {
-    readonly actorId: Identifier;
-    readonly status: string;
-  };
-  readonly externalIdentity?: {
-    readonly actorId: Identifier;
-    readonly status: string;
-  };
-  readonly tenantContext?: TenantContext;
-}
-
 export interface TrustedTenantContextBoundaryOptions {
   readonly boundaryId?: string;
   /**
-   * Optional verifier hook from an upstream identity pipeline (for example
-   * M1-02/M1-03 `deriveAssignRoleActorContext`) that throws if the upstream
-   * authentication result is not genuinely sealed.
+   * Optional additional verifier hook run after mandatory M1-02 authentication
+   * provenance verification (`deriveVerifiedTenantContext` & `deriveAssignRoleActorContext`).
+   * Cannot bypass the mandatory upstream WeakMap check.
    */
-  readonly assertUpstreamAuthentication?: (authResult: AuthenticatableIdentityOutcome) => void;
+  readonly assertUpstreamAuthentication?: (authResult: IdentityAuthenticationResult) => void;
 }
 
 export interface TrustedTenantContextBoundary {
   readonly verifier: TrustedTenantContextVerifier;
-  issueTrustedContext(source: TenantContext): TenantContext;
-  issueFromAuthenticationResult(authResult: AuthenticatableIdentityOutcome): TenantContext;
+  issueFromAuthenticationResult(authResult: IdentityAuthenticationResult): TenantContext;
 }
 
-function isValidNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-function freezeTenantContextHandle(source: TenantContext): TenantContext {
+function freezeTenantContextHandle(
+  source: Pick<TenantContext, "tenantId" | "actorId" | "roles" | "channel" | "correlationId">
+): TenantContext {
   return Object.freeze({
     tenantId: source.tenantId,
     actorId: source.actorId,
-    roles: Object.freeze([...source.roles]),
+    roles: Object.freeze([...source.roles]) as string[],
     channel: source.channel,
     correlationId: source.correlationId,
-  }) as TenantContext;
+  });
 }
 
 /**
- * Creates a server-side trusted tenant-context boundary paired with a WeakMap-backed
- * verifier. Only handles issued through this boundary's capability are accepted by a
- * bound `BoundedAgentRuntime`; arbitrary plain objects, spread clones, or handles from
- * another boundary fail closed.
+ * Creates a fail-closed server-side trusted tenant-context boundary paired with a
+ * WeakMap-backed verifier. Contexts are derived exclusively from the sealed M1-02
+ * snapshot stored inside `@niop/authorization`, never trusting mutable caller-visible
+ * fields post-authentication. Arbitrary plain objects, spread clones, forged or
+ * post-auth mutated `IdentityAuthenticationResult`s, or handles from another
+ * boundary fail closed.
  */
 export function createTrustedTenantContextBoundary(
   options: TrustedTenantContextBoundaryOptions = {}
 ): TrustedTenantContextBoundary {
   const boundaryId = options.boundaryId?.trim() || "server_auth_boundary";
   const sealedSnapshots = new WeakMap<object, VerifiedTenantInvocationSnapshot>();
-
-  const issueInternal = (source: TenantContext, verifiedBy: string): TenantContext => {
-    if (
-      typeof source !== "object" ||
-      source === null ||
-      Array.isArray(source) ||
-      !isValidNonEmptyString(source.tenantId) ||
-      !isValidNonEmptyString(source.actorId) ||
-      !isValidNonEmptyString(source.channel) ||
-      !isValidNonEmptyString(source.correlationId) ||
-      !Array.isArray(source.roles) ||
-      source.roles.some((r) => typeof r !== "string" || !r.trim())
-    ) {
-      throw new Error("invalid_trusted_tenant_context");
-    }
-
-    const handle = freezeTenantContextHandle(source);
-    const snapshot: VerifiedTenantInvocationSnapshot = Object.freeze({
-      tenantId: source.tenantId,
-      actorId: source.actorId,
-      roles: Object.freeze([...source.roles]),
-      channel: source.channel,
-      correlationId: source.correlationId,
-      verifiedBy,
-    });
-    sealedSnapshots.set(handle, snapshot);
-    return handle;
-  };
 
   return Object.freeze({
     verifier: Object.freeze({
@@ -106,22 +69,15 @@ export function createTrustedTenantContextBoundary(
       },
     }),
 
-    issueTrustedContext(source: TenantContext): TenantContext {
-      return issueInternal(source, boundaryId);
-    },
+    issueFromAuthenticationResult(authResult: IdentityAuthenticationResult): TenantContext {
+      // Mandatory M1-02 provenance check: returns complete sealed snapshot from
+      // @niop/authorization's private WeakMap and rejects any unsealed or mutated result.
+      const verifiedRuntime = deriveVerifiedTenantContext(authResult);
+      const verifiedActor = deriveAssignRoleActorContext(authResult);
 
-    issueFromAuthenticationResult(authResult: AuthenticatableIdentityOutcome): TenantContext {
       if (
-        typeof authResult !== "object" ||
-        authResult === null ||
-        authResult.authenticated !== true ||
-        !authResult.principal ||
-        authResult.principal.status !== "active" ||
-        !authResult.externalIdentity ||
-        authResult.externalIdentity.status !== "active" ||
-        authResult.externalIdentity.actorId !== authResult.principal.actorId ||
-        !authResult.tenantContext ||
-        authResult.tenantContext.actorId !== authResult.principal.actorId
+        verifiedActor.actorId !== verifiedRuntime.tenantContext.actorId ||
+        verifiedActor.tenantId !== verifiedRuntime.tenantContext.tenantId
       ) {
         throw new Error("untrusted_authentication_context");
       }
@@ -130,7 +86,18 @@ export function createTrustedTenantContextBoundary(
         options.assertUpstreamAuthentication(authResult);
       }
 
-      return issueInternal(authResult.tenantContext, `${boundaryId}:auth_pipeline`);
+      const sealedContext = verifiedRuntime.tenantContext;
+      const handle = freezeTenantContextHandle(sealedContext);
+      const snapshot: VerifiedTenantInvocationSnapshot = Object.freeze({
+        tenantId: sealedContext.tenantId,
+        actorId: sealedContext.actorId,
+        roles: Object.freeze([...sealedContext.roles]),
+        channel: sealedContext.channel,
+        correlationId: sealedContext.correlationId,
+        verifiedBy: `${boundaryId}:m1_02_sealed_snapshot`,
+      });
+      sealedSnapshots.set(handle, snapshot);
+      return handle;
     },
   });
 }
