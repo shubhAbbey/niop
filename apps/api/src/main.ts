@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import {
   assertDevelopmentSimulatorAllowed,
   ContextualPolicyEvaluator,
+  deriveVerifiedTenantContext,
   DevelopmentSimulatorIdentityProvider,
   IdentityAuthenticationPipeline,
   InMemoryChannelInstallationBinding,
@@ -21,13 +22,29 @@ import { InMemoryModuleRegistry } from "@niop/module-sdk";
 import { InMemoryAgentRegistry } from "@niop/agent-sdk";
 import { InMemoryWorkflowState, type WorkflowExecution, type WorkflowStatePort } from "@niop/workflow-sdk";
 import {
+  HmacChannelBoundaryVerifier,
+  InMemoryCapabilityDefinitionRegistry,
+  RequestGateway,
+  WebChannelAdapter,
+  type CapabilityDefinitionRegistryPort,
+  type CapabilityReadinessPort,
+  type ChannelBoundaryVerifierPort,
+  type GatewayExecutionInput,
+  type GatewayExecutionOutput,
+  type GatewayIdentityAuthenticatorPort,
+  type IntentClassificationInput,
+  type IntentClassifierPort,
+  type MultiCapabilityClassifiedIntent,
+  type RawWebChannelEvent,
+} from "@niop/platform-orchestrator";
+import {
   createApiErrorEnvelope,
-  findForbiddenSecurityFields,
+  type AuditSinkPort,
   type AuthorizationServicePort,
+  type EntitlementServicePort,
   type ExternalIdentityResolverPort,
   type IdentityCredentialInput,
   type IdentityProviderPort,
-  type IncomingRequest,
   type MfaStatusProviderPort,
   type OrganizationBrand,
   type TenantContext,
@@ -36,22 +53,44 @@ import {
 const DEFAULT_PORT = Number(process.env.API_PORT ?? 8080);
 const DEFAULT_WEB_INSTALLATION_REF = "web-demo-installation";
 const SERVER_CHANNEL_ID = "web";
-const DEMO_FORBIDDEN_FIELDS = ["demoTenantId", "demoActorId"] as const;
+
+export interface IntegrationReadinessCheckPort {
+  isIntegrationReady(tenantId: string, integrationId: string): boolean | Promise<boolean>;
+}
+
+export interface ModuleLifecycleReadinessPort {
+  checkReadiness(
+    tenantContext: TenantContext,
+    moduleId: string
+  ): Promise<{ readonly ready: boolean; readonly reasonCode?: string }>;
+}
 
 export interface NiopApiOptions {
   readonly nodeEnv?: string;
   readonly authMode?: string;
   readonly channelId?: string;
+  readonly channelVerifier?: ChannelBoundaryVerifierPort;
+  readonly channelSigningSecret?: string;
   readonly identityProvider?: IdentityProviderPort;
   readonly externalIdentityResolver?: ExternalIdentityResolverPort;
   readonly tenantContextResolver?: DetailedTenantContextResolverPort;
   readonly channelInstallationBinding?: ChannelInstallationBindingPort;
   readonly mfaStatusProvider?: MfaStatusProviderPort;
   readonly authorizationService?: AuthorizationServicePort;
+  readonly entitlementService?: EntitlementServicePort;
+  readonly capabilityRegistry?: CapabilityDefinitionRegistryPort;
+  readonly capabilityReadiness?: CapabilityReadinessPort;
+  readonly moduleLifecycleService?: ModuleLifecycleReadinessPort;
+  readonly integrationReadiness?: IntegrationReadinessCheckPort;
+  readonly intentClassifier?: IntentClassifierPort;
+  readonly confidenceThreshold?: number;
+  readonly auditSink?: AuditSinkPort;
+  readonly brandResolver?: (tenantId: string) => OrganizationBrand | undefined;
   readonly entitledTenants?: ReadonlySet<string>;
   readonly grants?: Map<string, Set<string>>;
   readonly workflowState?: WorkflowStatePort;
   readonly onExecution?: (context: TenantContext, execution: WorkflowExecution) => void | Promise<void>;
+  readonly onGatewayExecute?: (input: GatewayExecutionInput) => Promise<GatewayExecutionOutput>;
 }
 
 export interface NiopApiApp {
@@ -66,7 +105,7 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-async function readBody(req: IncomingMessage): Promise<unknown> {
+async function readBody(req: IncomingMessage): Promise<{ readonly parsed: unknown; readonly rawText: string }> {
   let body = "";
   for await (const chunk of req) {
     body += chunk;
@@ -74,18 +113,21 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
       throw new Error("payload_too_large");
     }
   }
-  return JSON.parse(body || "{}");
+  const rawText = body || "{}";
+  return {
+    parsed: JSON.parse(rawText),
+    rawText,
+  };
 }
 
 function extractBearerCredential(
-  req: IncomingMessage,
+  authorizationHeader: unknown,
   isDevelopmentSimulator: boolean
 ): IdentityCredentialInput | undefined {
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader !== "string") {
+  if (typeof authorizationHeader !== "string") {
     return undefined;
   }
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
   if (!match || !match[1]?.trim()) {
     return undefined;
   }
@@ -98,25 +140,25 @@ function extractBearerCredential(
 /**
  * Extracts an untrusted installation selection hint header, if provided.
  * This value is never trusted directly; ChannelInstallationBindingPort must
- * verify it against the server-side channel/session binding and active memberships.
+ * authorize any requested installation selection.
  */
-function readUntrustedInstallationSelection(req: IncomingMessage): string | undefined {
-  const headerVal = req.headers["x-niop-installation"];
-  if (typeof headerVal === "string" && headerVal.trim()) {
-    return headerVal.trim();
+function readUntrustedInstallationSelection(headerValue: unknown): string | undefined {
+  if (typeof headerValue !== "string") {
+    return undefined;
   }
-  return undefined;
+  const trimmed = headerValue.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function createDefaultDevExternalIdentities(): InMemoryExternalIdentityResolver {
   return new InMemoryExternalIdentityResolver([
     {
-      id: "ext_demo_user",
+      id: "ext_dev_demo",
       provider: "dev-simulator",
       providerSubject: "sim-user-demo",
       actorId: "user_demo",
       tenantInstallationId: DEFAULT_WEB_INSTALLATION_REF,
-      verifiedAt: "2026-12-09T00:00:00Z",
+      verifiedAt: "2026-12-01T00:00:00Z",
       status: "active",
     },
   ]);
@@ -247,6 +289,91 @@ function createDefaultDevChannelBinding(): InMemoryChannelInstallationBinding {
   });
 }
 
+function createDefaultIntentClassifier(): IntentClassifierPort {
+  return {
+    async classify(input: IntentClassificationInput): Promise<MultiCapabilityClassifiedIntent | undefined> {
+      const normalized = input.text.toLowerCase();
+      if (normalized.includes("policy and helpdesk") || normalized.includes("travel policy and ticket")) {
+        return {
+          intentId: "knowledge_and_helpdesk",
+          confidence: 0.9,
+          readOnly: false,
+          capabilities: [
+            {
+              moduleId: "knowledge-assistant",
+              capability: "knowledge.query",
+              requiredPermissions: ["knowledge.read"],
+              requiredIntegrations: [],
+              resourceType: "knowledge_base",
+            },
+            {
+              moduleId: "it-helpdesk",
+              capability: "helpdesk.create",
+              requiredPermissions: ["helpdesk.ticket.create"],
+              requiredIntegrations: ["helpdesk-connector"],
+              resourceType: "helpdesk_ticket",
+            },
+          ],
+        };
+      }
+      if (normalized.includes("knowledge") || normalized.includes("policy")) {
+        return {
+          intentId: "knowledge_query",
+          confidence: 0.92,
+          readOnly: true,
+          capabilities: [
+            {
+              moduleId: "knowledge-assistant",
+              capability: "knowledge.query",
+              requiredPermissions: ["knowledge.read"],
+              requiredIntegrations: [],
+              resourceType: "knowledge_base",
+            },
+          ],
+          workflowId: "knowledge-readonly",
+          agentId: "knowledge-agent",
+        };
+      }
+      return undefined;
+    },
+  };
+}
+
+function createDefaultCapabilityRegistry(): InMemoryCapabilityDefinitionRegistry {
+  return new InMemoryCapabilityDefinitionRegistry([
+    {
+      capability: "knowledge.query",
+      moduleId: "knowledge-assistant",
+      requiredPermissions: ["knowledge.read"],
+      requiredIntegrations: [],
+      resourceType: "knowledge_base",
+      riskLevel: "read",
+      requiresApproval: false,
+    },
+    {
+      capability: "helpdesk.create",
+      moduleId: "it-helpdesk",
+      requiredPermissions: ["helpdesk.ticket.create"],
+      requiredIntegrations: ["helpdesk-connector"],
+      resourceType: "helpdesk_ticket",
+      riskLevel: "reversible_write",
+      requiresApproval: false,
+    },
+  ]);
+}
+
+function createFailClosedUnconfiguredChannelVerifier(): ChannelBoundaryVerifierPort {
+  return {
+    async verify(input) {
+      return {
+        verified: false,
+        reasonCode: "channel_verifier_missing",
+        eventId: input.requestId,
+      };
+    },
+  };
+}
+
 export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
   const nodeEnv = (options.nodeEnv ?? process.env.NODE_ENV ?? "development").trim().toLowerCase();
   const isProduction = nodeEnv === "production";
@@ -316,6 +443,16 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
     requiredIntegrations: [],
     status: "approved",
   });
+  modules.register({
+    id: "it-helpdesk",
+    version: "0.1.0",
+    name: "IT Helpdesk",
+    description: "Tenant-scoped IT support intake",
+    capabilities: ["helpdesk.create"],
+    requiredPermissions: ["helpdesk.ticket.create"],
+    requiredIntegrations: ["helpdesk-connector"],
+    status: "approved",
+  });
   const agents = new InMemoryAgentRegistry();
   agents.register({
     id: "knowledge-agent",
@@ -329,11 +466,14 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
     maxExecutionMs: 10000,
   });
 
+  const useExplicitDevDemoEntitlement =
+    !isProduction && !options.authorizationService && !options.grants;
   const grants =
     options.grants ??
     (isProduction ? new Map() : new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]));
   const entitledTenants =
-    options.entitledTenants ?? (isProduction ? new Set() : new Set(["org_demo"]));
+    options.entitledTenants ??
+    (useExplicitDevDemoEntitlement ? new Set(["org_demo"]) : new Set<string>());
   const authorizationService =
     options.authorizationService ?? buildDefaultAuthorizationService(grants, entitledTenants);
   const workflowState = options.workflowState ?? new InMemoryWorkflowState();
@@ -344,6 +484,179 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
   const identityMode = identityProvider.isDevelopmentSimulator
     ? "dev-simulator"
     : identityProvider.providerId;
+
+  // Authoritative channel verifier must be explicitly configured (custom ChannelBoundaryVerifierPort
+  // or server-side HMAC channelSigningSecret); unconfigured instances fail closed.
+  const effectiveChannelVerifier: ChannelBoundaryVerifierPort =
+    options.channelVerifier ??
+    (options.channelSigningSecret?.trim()
+      ? new HmacChannelBoundaryVerifier({
+          secret: options.channelSigningSecret,
+          channelId: serverChannel,
+        })
+      : createFailClosedUnconfiguredChannelVerifier());
+
+  const channelAdapter = new WebChannelAdapter({
+    channelId: serverChannel,
+    verifier: effectiveChannelVerifier,
+  });
+
+  const authenticatedContexts = new WeakMap<object, TenantContext>();
+  const gatewayAuthenticator: GatewayIdentityAuthenticatorPort = {
+    async authenticate({ envelope, rawCredential }) {
+      const credInput =
+        typeof rawCredential === "object" && rawCredential !== null
+          ? (rawCredential as {
+              readonly credential?: IdentityCredentialInput;
+              readonly requestedInstallationRef?: string;
+            })
+          : {};
+
+      const authResult = await identityPipeline.authenticate({
+        credential: credInput.credential,
+        requestedInstallationRef: credInput.requestedInstallationRef,
+        channel: envelope.channel,
+        correlationId: envelope.correlationId,
+      });
+
+      if (!authResult.authenticated) {
+        return {
+          authenticated: false,
+          reasonCode: mapIdentityReasonToApiErrorCode(authResult.reasonCode),
+          reason: authResult.reasonCode,
+        };
+      }
+
+      // Enforce M1-02 WeakMap provenance sealing before constructing gateway context.
+      const verifiedRuntime = deriveVerifiedTenantContext(authResult);
+      const proofToken = Object.freeze({ correlationId: verifiedRuntime.tenantContext.correlationId });
+      authenticatedContexts.set(proofToken, verifiedRuntime.tenantContext);
+
+      return {
+        authenticated: true,
+        tenantContext: verifiedRuntime.tenantContext,
+        externalActorRef: verifiedRuntime.subject,
+        tenantInstallationId: verifiedRuntime.tenantInstallationId,
+        mfaStatus: verifiedRuntime.mfaStatus,
+        verifiedProof: proofToken,
+      };
+    },
+    verifyProvenance(proof, context) {
+      if (typeof proof !== "object" || proof === null) {
+        return false;
+      }
+      const expected = authenticatedContexts.get(proof);
+      if (!expected) {
+        return false;
+      }
+      return (
+        expected.tenantId === context.tenantId &&
+        expected.actorId === context.actorId &&
+        expected.channel === context.channel &&
+        expected.correlationId === context.correlationId &&
+        expected.roles.length === context.roles.length &&
+        expected.roles.every((role, idx) => role === context.roles[idx])
+      );
+    },
+  };
+
+  const readiness: CapabilityReadinessPort = options.capabilityReadiness ?? {
+    async isModuleEnabled(tenantId, moduleId, capability) {
+      if (options.moduleLifecycleService) {
+        const result = await options.moduleLifecycleService.checkReadiness(
+          {
+            tenantId,
+            actorId: "gateway_preflight",
+            roles: [],
+            channel: serverChannel,
+            correlationId: tenantId,
+          },
+          moduleId
+        );
+        if (!result.ready) {
+          return false;
+        }
+      }
+      const mod = modules.get(moduleId);
+      if (!mod || mod.status === "deprecated" || mod.lifecycleStatus === "suspended") {
+        return false;
+      }
+      return capability ? mod.capabilities.includes(capability) : true;
+    },
+    async isEntitled(tenantId, moduleId, capability) {
+      if (options.entitlementService) {
+        try {
+          return (await options.entitlementService.isEntitled(tenantId, moduleId, capability)) === true;
+        } catch {
+          return false;
+        }
+      }
+      if (options.entitledTenants) {
+        return options.entitledTenants.has(tenantId);
+      }
+      if (useExplicitDevDemoEntitlement) {
+        return entitledTenants.has(tenantId);
+      }
+      return false;
+    },
+    async isIntegrationReady(tenantId, integrationId) {
+      if (options.integrationReadiness) {
+        try {
+          return (await options.integrationReadiness.isIntegrationReady(tenantId, integrationId)) === true;
+        } catch {
+          return false;
+        }
+      }
+      return integrationId === "knowledge.query";
+    },
+  };
+
+  const gateway = new RequestGateway<RawWebChannelEvent>({
+    channelAdapter,
+    channelVerifier: effectiveChannelVerifier,
+    expectedChannel: serverChannel,
+    identityAuthenticator: gatewayAuthenticator,
+    classifier: options.intentClassifier ?? createDefaultIntentClassifier(),
+    capabilityRegistry: options.capabilityRegistry ?? createDefaultCapabilityRegistry(),
+    readiness,
+    authorizationService,
+    confidenceThreshold: options.confidenceThreshold,
+    auditSink: options.auditSink,
+    resolveBrand: options.brandResolver ?? (() => demoBrand),
+    executionPort: {
+      async execute(input: GatewayExecutionInput): Promise<GatewayExecutionOutput> {
+        // Defense-in-depth: approval-required requests are non-executable in M1-06.
+        if (input.preflight.requiresApproval) {
+          throw new Error("approval_required_non_executable");
+        }
+        if (options.onGatewayExecute) {
+          return options.onGatewayExecute(input);
+        }
+        const executionId = crypto.randomUUID();
+        const now = new Date().toISOString();
+        const execution: WorkflowExecution = {
+          id: executionId,
+          tenantId: input.tenantContext.tenantId,
+          workflowId: input.intent.workflowId ?? "knowledge-readonly",
+          status: "completed",
+          currentStep: "demo-response",
+          idempotencyKey: input.envelope.requestId,
+          createdAt: now,
+          updatedAt: now,
+        };
+        await workflowState.create(execution);
+        if (options.onExecution) {
+          await options.onExecution(input.tenantContext, execution);
+        }
+        const resolvedBrand = options.brandResolver?.(input.tenantContext.tenantId) ?? demoBrand;
+        return {
+          executionId,
+          status: "accepted",
+          message: `${resolvedBrand.assistantName}: Your request passed the demo entitlement and permission checks. Connect a knowledge retrieval adapter to provide grounded answers.`,
+        };
+      },
+    },
+  });
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const requestId = crypto.randomUUID();
@@ -357,6 +670,17 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
       });
     }
 
+    if (req.method === "GET" && req.url === "/v1/health") {
+      return json(res, 200, {
+        status: "ok",
+        mode: nodeEnv,
+        persistence: "in-memory",
+        durability: "ephemeral",
+        identity: identityMode,
+        channel: serverChannel,
+      });
+    }
+
     if (req.method !== "POST" || req.url !== "/v1/requests") {
       return json(
         res,
@@ -365,9 +689,9 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
       );
     }
 
-    let rawBody: unknown;
+    let bodyResult: { readonly parsed: unknown; readonly rawText: string };
     try {
-      rawBody = await readBody(req);
+      bodyResult = await readBody(req);
     } catch (error) {
       const issue = error instanceof Error ? error.message : "invalid_json";
       return json(
@@ -377,157 +701,85 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
       );
     }
 
-    if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
-      return json(
-        res,
-        400,
-        createApiErrorEnvelope("validation_failed", "Request body must be a JSON object.", requestId)
-      );
+    const credential = extractBearerCredential(
+      req.headers.authorization,
+      identityProvider.isDevelopmentSimulator
+    );
+    const requestedInstallationRef = readUntrustedInstallationSelection(
+      req.headers["x-niop-installation"]
+    );
+
+    const normalizedHeaders: Record<string, string | readonly string[] | undefined> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      normalizedHeaders[k.toLowerCase()] = v;
     }
 
-    const bodyRecord = rawBody as Record<string, unknown>;
-
-    // 1. Reject caller-supplied security/identity fields before any authentication or execution.
-    const forbiddenFields = [
-      ...findForbiddenSecurityFields(bodyRecord),
-      ...DEMO_FORBIDDEN_FIELDS.filter((field) => field in bodyRecord),
-    ];
-    if (forbiddenFields.length > 0) {
-      return json(
-        res,
-        400,
-        createApiErrorEnvelope(
-          "validation_failed",
-          "Caller-supplied identity or security fields are not permitted.",
-          requestId,
-          forbiddenFields.map((field) => ({ field, issue: "forbidden_security_field" }))
-        )
-      );
-    }
-
-    const text = typeof bodyRecord.text === "string" ? bodyRecord.text : "";
-    if (!text.trim()) {
-      return json(
-        res,
-        400,
-        createApiErrorEnvelope("validation_failed", "Request text is required.", requestId, [
-          { field: "text", issue: "message_required" },
-        ])
-      );
-    }
-
-    // Authoritative channel identity comes strictly from the server-side channel adapter context,
-    // never from untrusted request body fields.
-    const channel = serverChannel;
-
-    // 2-7. Verify credential, resolve principal, validate trusted channel/installation binding,
-    // verify external identity & active membership, and construct trusted TenantContext.
-    const credential = extractBearerCredential(req, identityProvider.isDevelopmentSimulator);
-    const requestedInstallationRef = readUntrustedInstallationSelection(req);
-
-    const authResult = await identityPipeline.authenticate({
-      credential,
-      requestedInstallationRef,
-      channel,
-      correlationId: requestId,
-    });
-
-    if (!authResult.authenticated) {
-      const apiCode = mapIdentityReasonToApiErrorCode(authResult.reasonCode);
-      const status =
-        apiCode === "provider_unavailable"
-          ? 503
-          : apiCode === "authentication_required"
-            ? 401
-            : 403;
-      return json(
-        res,
-        status,
-        createApiErrorEnvelope(
-          apiCode,
-          "Authentication or tenant context verification failed.",
-          requestId,
-          [{ issue: authResult.reasonCode }]
-        )
-      );
-    }
-
-    const context = authResult.tenantContext;
-    const incoming: IncomingRequest = {
-      requestId,
-      channel: context.channel,
-      externalActorRef: authResult.externalIdentity.providerSubject,
-      installationRef: authResult.externalIdentity.tenantInstallationId,
-      text,
-      receivedAt: new Date().toISOString(),
-    };
-
-    // Continue existing demonstration request path using strictly server-derived TenantContext.
-    const intent =
-      incoming.text.toLowerCase().includes("knowledge") ||
-      incoming.text.toLowerCase().includes("policy")
-        ? "knowledge.query"
-        : "unknown";
-    const module = modules.get("knowledge-assistant");
-
-    if (intent === "unknown" || !module?.capabilities.includes(intent)) {
-      return json(res, 200, {
-        status: "needs_clarification",
-        requestId: incoming.requestId,
-        message: `${demoBrand.assistantName}: Please clarify what you would like help with.`,
-      });
-    }
-
-    const decision = await authorizationService.authorize({
-      tenantContext: context,
-      action: "knowledge.read",
-      resourceType: "knowledge_base",
-      resourceTenantId: context.tenantId,
-      mfaAssurance: authResult.mfaStatus,
-      attributes: {
-        moduleId: "knowledge-assistant",
-        capability: "knowledge.query",
+    const outcome = await gateway.processRawEvent(
+      {
+        body: bodyResult.parsed,
+        rawBodyText: bodyResult.rawText,
+        headers: normalizedHeaders,
+        requestId,
+        correlationId: requestId,
+        ...(requestedInstallationRef ? { installationRef: requestedInstallationRef } : {}),
       },
-    });
-    if (!decision.allowed) {
-      if (decision.reasonCode === "capability_not_enabled") {
-        return json(res, 403, {
-          status: "denied",
-          requestId: incoming.requestId,
-          message: `${demoBrand.assistantName}: This capability is not enabled for your organization. Please contact your administrator.`,
-        });
-      }
-      return json(res, 403, {
-        status: "denied",
-        requestId: incoming.requestId,
-        message: `${demoBrand.assistantName}: You do not have permission to use this capability.`,
+      { credential, requestedInstallationRef }
+    );
+
+    if (outcome.status === "accepted") {
+      const agentId = outcome.intent.agentId
+        ? agents.get(outcome.intent.agentId)?.id
+        : undefined;
+      return json(res, outcome.httpStatus, {
+        status: "accepted",
+        requestId: outcome.requestId,
+        correlationId: outcome.correlationId,
+        executionId: outcome.executionId,
+        message: outcome.response.message,
+        ...(agentId ? { agent: agentId } : {}),
+        checkedCapabilities: outcome.preflight.checkedCapabilities.map((c) => c.capability),
+        checkedPermissions: outcome.preflight.checkedPermissions,
       });
     }
 
-    const executionId = crypto.randomUUID();
-    const now = new Date().toISOString();
-    const execution: WorkflowExecution = {
-      id: executionId,
-      tenantId: context.tenantId,
-      workflowId: "knowledge-readonly",
-      status: "completed",
-      currentStep: "demo-response",
-      idempotencyKey: incoming.requestId,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await workflowState.create(execution);
-    if (options.onExecution) {
-      await options.onExecution(context, execution);
+    if (outcome.status === "needs_clarification") {
+      return json(res, outcome.httpStatus, {
+        status: "needs_clarification",
+        requestId: outcome.requestId,
+        correlationId: outcome.correlationId,
+        message: outcome.message,
+      });
     }
 
-    return json(res, 200, {
-      status: "accepted",
-      requestId: incoming.requestId,
-      executionId,
-      message: `${demoBrand.assistantName}: Your request passed the demo entitlement and permission checks. Connect a knowledge retrieval adapter to provide grounded answers.`,
-      agent: agents.get("knowledge-agent")?.id,
-    });
+    if (outcome.status === "approval_required") {
+      return json(res, outcome.httpStatus, {
+        status: "approval_required",
+        requestId: outcome.requestId,
+        correlationId: outcome.correlationId,
+        reasonCode: outcome.reasonCode,
+        requiresApproval: outcome.requiresApproval,
+        policyIds: outcome.policyIds,
+        obligations: outcome.obligations,
+        checkedCapabilities: outcome.preflight.checkedCapabilities.map((c) => c.capability),
+        checkedPermissions: outcome.preflight.checkedPermissions,
+        message: outcome.message,
+        error: outcome.errorEnvelope.error,
+      });
+    }
+
+    // Post-auth authorization/preflight denials return branded denied status + error envelope.
+    if (outcome.tenantId) {
+      return json(res, outcome.httpStatus, {
+        status: "denied",
+        requestId: outcome.requestId,
+        correlationId: outcome.correlationId,
+        reasonCode: outcome.reasonCode,
+        message: outcome.message,
+        error: outcome.errorEnvelope.error,
+      });
+    }
+
+    return json(res, outcome.httpStatus, outcome.errorEnvelope);
   };
 
   const server = createServer(handleRequest);
@@ -541,7 +793,9 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  const { server, identityMode } = createNiopApiApp();
+  const { server, identityMode } = createNiopApiApp({
+    channelSigningSecret: process.env.NIOP_WEB_CHANNEL_SECRET,
+  });
   server.listen(DEFAULT_PORT, () => {
     console.log(`NIOP API development server listening on ${DEFAULT_PORT} (identity=${identityMode})`);
   });

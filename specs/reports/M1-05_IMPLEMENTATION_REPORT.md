@@ -7,10 +7,10 @@
 **Initial M1-04 Baseline SHA:** `8e2b6d908096224e132f30bcc862f1e0ede5b337`
 **Previous Reviewed Commit (`test_dev`):** `5d51c15f03a997098342f760efda2a6c35500be4`
 **Current Corrective Baseline Commit (`test_dev` HEAD):** `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`
-**Current Corrective Working Tree:** Uncommitted invocation-envelope, revoked-Proxy, and fail-closed `allowedToolIds` validation corrective changes on top of committed baseline `0e1cd971d0e2508ece4f2f06c945dcbd37886e14` (ending `HEAD` remains `0e1cd971d0e2508ece4f2f06c945dcbd37886e14`; no commit, push, branch change, or merge performed)
+**Final Accepted M1-05 Commit (`test_dev` baseline for M1-06):** `90ee0190723d966ff89911a6d457c79c6bb527bc`
 **Milestone:** M1-05 — Agent registry, SDK and bounded agent runtime (Canonical Phases 4 & 8)
 **Accepted Dependencies:** M1-00, M1-01, M1-02, M1-03, and M1-04 (explicitly owner-accepted 2026-12-10)
-**Status:** **Invocation-Boundary Correction Implemented & Verified — Pending Independent Review & Explicit Owner Acceptance (Not Self-Accepted)**
+**Status:** **Owner-Accepted on 2026-12-10** (committed in `90ee0190723d966ff89911a6d457c79c6bb527bc` on `test_dev`)
 
 ---
 
@@ -113,7 +113,7 @@
 - **Unit Tested:** All `@niop/authorization` (31 tests) and `@niop/agent-sdk` (16 tests) unit/security/regression cases.
 - **Architecture Tested:** `tests/architecture.test.ts` (3 tests passed; acyclic deps and zero forbidden imports).
 - **Runtime Verified (In-Process Mock):** Deterministic in-process Vitest execution of `BoundedAgentRuntime`, `AgentCatalogRegistry`, `AgentEvaluationHarness`, and `IdentityAuthenticationPipeline` using explicit `mode: "mock"` adapters (and `apps/api` integration tests `agent-manifests.test.ts` wiring M1-02/M1-03/M1-04/M1-05).
-- **Pending Independent Review / Owner Acceptance:** M1-05 corrective work remains **pending independent review** and **pending explicit owner acceptance** (not self-accepted).
+- **Owner Acceptance Closeout:** M1-05 was formally **owner-accepted on 2026-12-10** at committed `test_dev` baseline `90ee0190723d966ff89911a6d457c79c6bb527bc` prior to M1-06 authorization. No M1-05 implementation code was altered by this closeout update.
 - **Not Verified:** Live HTTP server binding/network calls (blocked by Windows sandbox loopback TCP `EACCES`; `main.test.ts` invokes `handleRequest` directly); `apps/ai-service` Python tests (outside M1-05 scope); live third-party LLM provider calls.
 - **Deferred:** Tool execution broker & approval engine (M1-08), durable persistence (M1-09 / ADR-008 Option A), concrete LLM provider adapters & full retrieval/injection corpus (M1-11), completion of NIOP draft manifests in `agents/*/agent.json` (M1-10/M1-11), and formal owner acceptance.
 
@@ -128,4 +128,4 @@
   - Repository draft files `agents/*/agent.json` remain incomplete drafts without M1-05 governance fields (verified failing closed until M1-10/M1-11).
   - Process-local in-memory state under ADR-008 Option A only (ephemeral across restarts/instances).
 - **Scope & Git Confirmations:** No commit, push, merge, pull request, branch switch, M1-06+ implementation, broker bypass, or accepted-milestone modification occurred.
-- **Recommendation:** **Ready for independent review** — M1-05 remains **open and pending independent review and owner acceptance** (not self-accepted).
+- **Recommendation & Acceptance Record:** **Formally owner-accepted on 2026-12-10** (closeout recorded during M1-06 preflight without modifying M1-05 implementation code).

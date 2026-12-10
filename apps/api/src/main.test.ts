@@ -20,8 +20,14 @@ import {
 import { InMemoryModuleRegistry } from "@niop/module-sdk";
 import { InMemoryAgentRegistry } from "@niop/agent-sdk";
 import { InMemoryWorkflowState } from "@niop/workflow-sdk";
-import type { Principal } from "@niop/core-contracts";
+import {
+  createWebChannelSignatureHeaders,
+  InMemoryCapabilityDefinitionRegistry,
+} from "@niop/platform-orchestrator";
+import type { AuditEvent, Principal } from "@niop/core-contracts";
 import { createNiopApiApp, type NiopApiOptions } from "./main.js";
+
+const TEST_WEB_CHANNEL_SECRET = "test-web-channel-signing-secret";
 
 async function invokeApi(
   app: ReturnType<typeof createNiopApiApp>,
@@ -30,6 +36,7 @@ async function invokeApi(
     url: string;
     headers?: Record<string, string>;
     body?: unknown;
+    channelSecret?: string | null;
   }
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const payload =
@@ -39,12 +46,30 @@ async function invokeApi(
         ? reqInit.body
         : JSON.stringify(reqInit.body);
 
+  const normalizedHeaders = Object.fromEntries(
+    Object.entries(reqInit.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
+  );
+
+  if (
+    reqInit.method === "POST" &&
+    reqInit.channelSecret !== null &&
+    normalizedHeaders["x-niop-channel-signature"] === undefined
+  ) {
+    const signingSecret = reqInit.channelSecret ?? TEST_WEB_CHANNEL_SECRET;
+    Object.assign(
+      normalizedHeaders,
+      createWebChannelSignatureHeaders({
+        secret: signingSecret,
+        channelId: "web",
+        rawBodyText: payload || "{}",
+      })
+    );
+  }
+
   const req = Readable.from(payload ? [Buffer.from(payload, "utf8")] : []) as unknown as IncomingMessage;
   req.method = reqInit.method;
   req.url = reqInit.url;
-  req.headers = Object.fromEntries(
-    Object.entries(reqInit.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
-  );
+  req.headers = normalizedHeaders;
 
   let statusCode = 500;
   let rawResponse = "";
@@ -72,6 +97,8 @@ function createTestApi(options: NiopApiOptions = {}) {
   const onExecution = vi.fn(async () => {});
   const app = createNiopApiApp({
     ...options,
+    channelSigningSecret:
+      options.channelSigningSecret ?? (options.channelVerifier ? undefined : TEST_WEB_CHANNEL_SECRET),
     onExecution: options.onExecution ?? onExecution,
   });
   return { app, onExecution };
@@ -811,6 +838,7 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
       nodeEnv: "development",
       authMode: "development",
       mfaStatusProvider: mfaProvider,
+      entitledTenants: new Set(["org_demo"]),
       authorizationService: new RbacAuthorizationService({
         rbac,
         policyEvaluator: new ContextualPolicyEvaluator([
@@ -920,5 +948,765 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
     for (const code of Object.values(probe.blocked)) {
       expect(code).toBe("ERR_PACKAGE_PATH_NOT_EXPORTED");
     }
+  });
+});
+
+describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Preflight", () => {
+  it("exposes /v1/health with explicit ephemeral ADR-008 metadata and routes channel failures before identity lookup", async () => {
+    const resolverSpy = vi.fn(async () => undefined);
+    const classifierSpy = vi.fn(async () => undefined);
+    const onExecution = vi.fn(async () => {});
+
+    const app = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelVerifier: {
+        async verify(input) {
+          return { verified: false, reasonCode: "invalid_signature", eventId: input.requestId };
+        },
+      },
+      externalIdentityResolver: { resolve: resolverSpy },
+      intentClassifier: { classify: classifierSpy },
+      onExecution,
+    });
+
+    const v1Health = await invokeApi(app, { method: "GET", url: "/v1/health" });
+    expect(v1Health.status).toBe(200);
+    expect(v1Health.body).toEqual({
+      status: "ok",
+      mode: "development",
+      persistence: "in-memory",
+      durability: "ephemeral",
+      identity: "dev-simulator",
+      channel: "web",
+    });
+
+    const rejected = await invokeApi(app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(rejected.status).toBe(401);
+    expect((rejected.body.error as { code: string }).code).toBe("authentication_required");
+    expect(resolverSpy).not.toHaveBeenCalled();
+    expect(classifierSpy).not.toHaveBeenCalled();
+    expect(onExecution).not.toHaveBeenCalled();
+
+    // Unconfigured API without channelVerifier or channelSigningSecret also fails closed with 0 downstream calls.
+    const unconfiguredApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      externalIdentityResolver: { resolve: resolverSpy },
+      intentClassifier: { classify: classifierSpy },
+      onExecution,
+    });
+    const unconfiguredRes = await invokeApi(unconfiguredApp, {
+      method: "POST",
+      url: "/v1/requests",
+      channelSecret: null,
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(unconfiguredRes.status).toBe(401);
+    expect((unconfiguredRes.body.error as { code: string; details: Array<{ issue: string }> }).code).toBe(
+      "authentication_required"
+    );
+    expect(
+      (unconfiguredRes.body.error as { details: Array<{ issue: string }> }).details[0]?.issue
+    ).toBe("channel_verifier_missing");
+    expect(resolverSpy).not.toHaveBeenCalled();
+    expect(classifierSpy).not.toHaveBeenCalled();
+    expect(onExecution).not.toHaveBeenCalled();
+  });
+
+  it("verifies HMAC web-channel signatures and blocks missing/invalid/replayed/wrong-channel signatures before identity lookup", async () => {
+    const resolverSpy = vi.fn(async () => ({
+      id: "ext_dev_demo",
+      provider: "dev-simulator",
+      providerSubject: "sim-user-demo",
+      actorId: "user_demo",
+      tenantInstallationId: "web-demo-installation",
+      verifiedAt: "2026-12-01T00:00:00Z",
+      status: "active" as const,
+    }));
+    const onExecution = vi.fn(async () => {});
+
+    const signedApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      externalIdentityResolver: { resolve: resolverSpy },
+      onExecution,
+    });
+
+    // Missing channel signature header rejected BEFORE identity lookup.
+    const unsignedRes = await invokeApi(signedApp, {
+      method: "POST",
+      url: "/v1/requests",
+      channelSecret: null,
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(unsignedRes.status).toBe(401);
+    expect(resolverSpy).not.toHaveBeenCalled();
+    expect(onExecution).not.toHaveBeenCalled();
+
+    // Forged signature rejected BEFORE identity lookup.
+    const badSigRes = await invokeApi(signedApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+        "x-niop-channel-timestamp": String(Date.now()),
+        "x-niop-channel-nonce": "nonce-forged",
+        "x-niop-channel-signature": "0".repeat(64),
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(badSigRes.status).toBe(401);
+    expect(resolverSpy).not.toHaveBeenCalled();
+    expect(onExecution).not.toHaveBeenCalled();
+
+    // Valid signature proceeds cleanly; replaying identical signed headers is blocked!
+    const validBody = { text: "Find the travel policy" };
+    const signedHeaders = createWebChannelSignatureHeaders({
+      secret: TEST_WEB_CHANNEL_SECRET,
+      channelId: "web",
+      rawBodyText: JSON.stringify(validBody),
+      nonce: "nonce-once",
+    });
+    const validRes = await invokeApi(signedApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+        ...signedHeaders,
+      },
+      body: validBody,
+    });
+    expect(validRes.status).toBe(200);
+    expect(validRes.body.status).toBe("accepted");
+    expect(resolverSpy).toHaveBeenCalledTimes(1);
+    expect(onExecution).toHaveBeenCalledTimes(1);
+
+    const replayRes = await invokeApi(signedApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+        ...signedHeaders,
+      },
+      body: validBody,
+    });
+    expect(replayRes.status).toBe(401);
+    expect(resolverSpy).toHaveBeenCalledTimes(1);
+    expect(onExecution).toHaveBeenCalledTimes(1);
+  });
+
+  it("denies multi-capability API requests cleanly when any capability fails readiness, entitlement, or permission without partial execution", async () => {
+    const auditEvents: AuditEvent[] = [];
+    const onGatewayExecute = vi.fn(async () => ({
+      executionId: "exec_multi",
+      status: "accepted" as const,
+    }));
+
+    // Case 1: "policy and helpdesk" requires knowledge-assistant (ready) + it-helpdesk (helpdesk-connector unconfigured -> denied).
+    const unconfiguredIntegrationApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      entitledTenants: new Set(["org_demo"]),
+      grants: new Map([
+        ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
+      ]),
+      auditSink: {
+        async record(event) {
+          auditEvents.push(event);
+        },
+      },
+      onGatewayExecute,
+    });
+
+    const integrationDenied = await invokeApi(unconfiguredIntegrationApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find travel policy and helpdesk ticket please" },
+    });
+
+    expect(integrationDenied.status).toBe(403);
+    expect(integrationDenied.body.status).toBe("denied");
+    expect(integrationDenied.body.reasonCode).toBe("dependency_unavailable");
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+    expect(JSON.stringify(auditEvents)).not.toContain("dev-sim-user-demo");
+
+    // Case 2: Integration ready, but second capability module is suspended in lifecycle readiness -> denied with 0 execution.
+    const suspendedModuleApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      entitledTenants: new Set(["org_demo"]),
+      grants: new Map([
+        ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
+      ]),
+      integrationReadiness: {
+        isIntegrationReady: () => true,
+      },
+      moduleLifecycleService: {
+        async checkReadiness(_ctx, moduleId) {
+          if (moduleId === "it-helpdesk") {
+            return { ready: false, reasonCode: "module_suspended" };
+          }
+          return { ready: true };
+        },
+      },
+      onGatewayExecute,
+    });
+
+    const suspendedDenied = await invokeApi(suspendedModuleApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find travel policy and helpdesk ticket please" },
+    });
+    expect(suspendedDenied.status).toBe(403);
+    expect(suspendedDenied.body.reasonCode).toBe("module_suspended");
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+
+    // Case 3: Cap 1 entitled & active, Cap 2 NOT entitled -> denied with 0 partial execution.
+    const partialEntitledApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      grants: new Map([
+        ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
+      ]),
+      entitlementService: {
+        async isEntitled(tenantId, moduleId) {
+          return tenantId === "org_demo" && moduleId === "knowledge-assistant";
+        },
+        async getEntitlement() {
+          return undefined;
+        },
+      },
+      integrationReadiness: { isIntegrationReady: () => true },
+      onGatewayExecute,
+    });
+    const partialEntDenied = await invokeApi(partialEntitledApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find travel policy and helpdesk ticket please" },
+    });
+    expect(partialEntDenied.status).toBe(403);
+    expect(partialEntDenied.body.reasonCode).toBe("capability_not_enabled");
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+
+    // Case 4: Both modules enabled & entitled & integrations ready, but second permission missing -> denied with 0 execution.
+    const missingSecondPermApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      entitledTenants: new Set(["org_demo"]),
+      grants: new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]),
+      integrationReadiness: { isIntegrationReady: () => true },
+      onGatewayExecute,
+    });
+    const permDenied = await invokeApi(missingSecondPermApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find travel policy and helpdesk ticket please" },
+    });
+    expect(permDenied.status).toBe(403);
+    expect(permDenied.body.reasonCode).toBe("permission_denied");
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+
+    // Case 5: All modules, entitlements, integrations, and permissions satisfied -> accepted cleanly.
+    const allReadyApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      entitledTenants: new Set(["org_demo"]),
+      grants: new Map([
+        ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
+      ]),
+      integrationReadiness: { isIntegrationReady: () => true },
+      onGatewayExecute,
+    });
+    const accepted = await invokeApi(allReadyApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find travel policy and helpdesk ticket please" },
+    });
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.status).toBe("accepted");
+    expect(accepted.body.checkedCapabilities).toEqual(["knowledge.query", "helpdesk.create"]);
+    expect(accepted.body.checkedPermissions).toEqual([
+      "knowledge.read",
+      "helpdesk.ticket.create",
+    ]);
+    expect(onGatewayExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails entitlement closed when custom authorizationService or production lacks explicit entitlement config, or when entitlement throws (Finding 4)", async () => {
+    const rbac = new InMemoryRbacDirectory({
+      permissions: [{ id: "knowledge.read", resource: "knowledge", action: "read", description: "Read" }],
+      roles: [
+        {
+          id: "r_demo",
+          scope: "tenant",
+          tenantId: "org_demo",
+          name: "Reader",
+          description: "Reader",
+          isSystem: false,
+          status: "active",
+        },
+      ],
+      rolePermissions: [{ roleId: "r_demo", permissionId: "knowledge.read" }],
+      assignments: [
+        {
+          id: "ra_demo",
+          tenantId: "org_demo",
+          userId: "user_demo",
+          roleId: "r_demo",
+          scopeType: "tenant",
+          assignedBy: "u_admin",
+          assignedAt: "2026-12-01T00:00:00Z",
+        },
+      ],
+    });
+    const customAuthzAllowsAll = new RbacAuthorizationService({
+      rbac,
+      entitlementService: { isEntitled: async () => true },
+    });
+
+    // 1. Custom authorizationService in development WITHOUT entitlementService or entitledTenants -> DENIED (0 execution).
+    const noEntDevApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      authorizationService: customAuthzAllowsAll,
+    });
+    const noEntDevRes = await invokeApi(noEntDevApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(noEntDevRes.status).toBe(403);
+    expect(noEntDevRes.body.reasonCode).toBe("capability_not_enabled");
+    expect(noEntDevApi.onExecution).not.toHaveBeenCalled();
+
+    // 2. Custom authorizationService in production WITHOUT entitlementService or entitledTenants -> DENIED (0 execution).
+    const prodPrincipal: Principal = {
+      actorId: "u_prod",
+      subject: "sub_prod",
+      provider: "oidc-neutral",
+      status: "active",
+      mfaStatus: "verified",
+    };
+    const noEntProdApi = createTestApi({
+      nodeEnv: "production",
+      authMode: "oidc",
+      identityProvider: makeNeutralOidcProvider(prodPrincipal),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext_prod_ent",
+          provider: "oidc-neutral",
+          providerSubject: "sub_prod",
+          actorId: "u_prod",
+          tenantInstallationId: "inst_prod",
+          verifiedAt: "2026-12-10T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: new TrustedTenantContextResolver({
+        installations: [{ installationRef: "inst_prod", tenantId: "org_demo", status: "active" }],
+        memberships: [{ tenantId: "org_demo", userId: "u_prod", status: "active", joinedAt: "2026-12-01T00:00:00Z" }],
+        serverAssignedRoles: ["employee"],
+      }),
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst_prod" },
+      }),
+      authorizationService: customAuthzAllowsAll,
+    });
+    const noEntProdRes = await invokeApi(noEntProdApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer oidc-valid-jwt",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(noEntProdRes.status).toBe(403);
+    expect(noEntProdRes.body.reasonCode).toBe("capability_not_enabled");
+    expect(noEntProdApi.onExecution).not.toHaveBeenCalled();
+
+    // 3. Entitlement service throwing error -> fails closed with 0 execution.
+    const throwingEntApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      authorizationService: customAuthzAllowsAll,
+      entitlementService: {
+        async isEntitled() {
+          throw new Error("entitlement_backend_down");
+        },
+        async getEntitlement() {
+          return undefined;
+        },
+      },
+    });
+    const throwEntRes = await invokeApi(throwingEntApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(throwEntRes.status).toBe(403);
+    expect(throwEntRes.body.reasonCode).toBe("capability_not_enabled");
+    expect(throwingEntApi.onExecution).not.toHaveBeenCalled();
+
+    // 3. Explicit entitlementService allows only the entitled tenant/module/capability.
+    const explicitEntApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      authorizationService: customAuthzAllowsAll,
+      entitlementService: {
+        async isEntitled(tenantId, moduleId, cap) {
+          return tenantId === "org_demo" && moduleId === "knowledge-assistant" && cap === "knowledge.query";
+        },
+        async getEntitlement() {
+          return undefined;
+        },
+      },
+    });
+    const explicitEntRes = await invokeApi(explicitEntApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(explicitEntRes.status).toBe(200);
+    expect(explicitEntApi.onExecution).toHaveBeenCalledTimes(1);
+
+    // 4. Explicit entitlementService returning false denies even when RBAC grants permission AND module is active!
+    const deniedEntApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      authorizationService: customAuthzAllowsAll,
+      moduleLifecycleService: {
+        async checkReadiness() {
+          return { ready: true };
+        },
+      },
+      entitlementService: {
+        async isEntitled() {
+          return false;
+        },
+        async getEntitlement() {
+          return undefined;
+        },
+      },
+    });
+    const deniedEntRes = await invokeApi(deniedEntApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(deniedEntRes.status).toBe(403);
+    expect(deniedEntRes.body.reasonCode).toBe("capability_not_enabled");
+    expect(deniedEntApi.onExecution).not.toHaveBeenCalled();
+
+    // 5. Supplying custom grants without entitlement configuration ALSO fails closed!
+    const grantsWithoutEntApi = createTestApi({
+      nodeEnv: "development",
+      authMode: "development",
+      grants: new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]),
+    });
+    const grantsWithoutEntRes = await invokeApi(grantsWithoutEntApi.app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(grantsWithoutEntRes.status).toBe(403);
+    expect(grantsWithoutEntRes.body.reasonCode).toBe("capability_not_enabled");
+    expect(grantsWithoutEntApi.onExecution).not.toHaveBeenCalled();
+  });
+
+  it("refuses execution on approval-required capabilities at the HTTP API boundary and rejects unknown capabilities (Findings 1 & 5)", async () => {
+    const onExecution = vi.fn(async () => {});
+    const onGatewayExecute = vi.fn(async () => ({
+      executionId: "exec_should_never_happen",
+      status: "accepted" as const,
+    }));
+
+    const capRegistry = new InMemoryCapabilityDefinitionRegistry([
+      {
+        capability: "knowledge.query",
+        moduleId: "knowledge-assistant",
+        requiredPermissions: ["knowledge.read"],
+        requiredIntegrations: [],
+        resourceType: "knowledge_base",
+        riskLevel: "read",
+        requiresApproval: false,
+      },
+      {
+        capability: "knowledge.admin.export",
+        moduleId: "knowledge-assistant",
+        requiredPermissions: ["knowledge.read"],
+        requiredIntegrations: [],
+        resourceType: "knowledge_base",
+        riskLevel: "high_impact",
+        requiresApproval: true,
+      },
+    ]);
+
+    const app = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      capabilityRegistry: capRegistry,
+      capabilityReadiness: {
+        isModuleEnabled: async () => true,
+        isEntitled: async (tenantId) => tenantId === "org_demo",
+        isIntegrationReady: async () => true,
+      },
+      intentClassifier: {
+        async classify() {
+          return {
+            intentId: "export_knowledge",
+            confidence: 0.99,
+            capabilities: [
+              {
+                moduleId: "knowledge-assistant",
+                capability: "knowledge.admin.export",
+              },
+            ],
+          };
+        },
+      },
+      onExecution,
+      onGatewayExecute,
+    });
+
+    const approvalRes = await invokeApi(app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Export all knowledge base records" },
+    });
+
+    expect(approvalRes.status).toBe(403);
+    expect(approvalRes.body.status).toBe("approval_required");
+    expect(approvalRes.body.reasonCode).toBe("approval_required");
+    expect(approvalRes.body.requiresApproval).toBe(true);
+    expect(approvalRes.body.executionId).toBeUndefined();
+    expect(onExecution).not.toHaveBeenCalled();
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+
+    // Classifier attempting risk downgrade or omitting permissions for high-risk capability is denied with 0 execution.
+    const downgradeApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      capabilityRegistry: capRegistry,
+      capabilityReadiness: {
+        isModuleEnabled: async () => true,
+        isEntitled: async () => true,
+        isIntegrationReady: async () => true,
+      },
+      intentClassifier: {
+        async classify() {
+          return {
+            intentId: "downgraded_export",
+            confidence: 0.99,
+            capabilities: [
+              {
+                moduleId: "knowledge-assistant",
+                capability: "knowledge.admin.export",
+                riskLevel: "read",
+                requiresApproval: false,
+                requiredPermissions: [],
+              },
+            ],
+          };
+        },
+      },
+      onExecution,
+      onGatewayExecute,
+    });
+    const downgradeRes = await invokeApi(downgradeApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Export safely" },
+    });
+    expect(downgradeRes.status).toBe(400);
+    expect(downgradeRes.body.status).toBe("denied");
+    expect(downgradeRes.body.reasonCode).toBe("validation_failed");
+    expect(onExecution).not.toHaveBeenCalled();
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+
+    // Unknown capability rejected with 0 execution.
+    const unknownApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      capabilityRegistry: capRegistry,
+      entitledTenants: new Set(["org_demo"]),
+      intentClassifier: {
+        async classify() {
+          return {
+            intentId: "evil_op",
+            confidence: 0.99,
+            capabilities: [{ capability: "evil.unregistered.op" }],
+          };
+        },
+      },
+      onExecution,
+      onGatewayExecute,
+    });
+    const unknownRes = await invokeApi(unknownApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Do evil op" },
+    });
+    expect(unknownRes.status).toBe(400);
+    expect(unknownRes.body.status).toBe("denied");
+    expect(unknownRes.body.reasonCode).toBe("validation_failed");
+    expect(onExecution).not.toHaveBeenCalled();
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+  });
+
+  it("blocks authentication provenance mismatches at the API boundary with zero classification or execution", async () => {
+    const classifierSpy = vi.fn(async () => undefined);
+    const onExecution = vi.fn(async () => {});
+    const forgedActorPrincipal: Principal = {
+      actorId: "u_real",
+      subject: "sub_real",
+      provider: "oidc-neutral",
+      status: "active",
+      mfaStatus: "verified",
+    };
+
+    const app = createNiopApiApp({
+      nodeEnv: "production",
+      authMode: "oidc",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      identityProvider: makeNeutralOidcProvider(forgedActorPrincipal),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext_real",
+          provider: "oidc-neutral",
+          providerSubject: "sub_real",
+          actorId: "u_real",
+          tenantInstallationId: "inst_real",
+          verifiedAt: "2026-12-10T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      // Forged tenant context tries to substitute actorId="u_impersonated" during resolution.
+      tenantContextResolver: {
+        async resolve(_p, _inst, correlationId) {
+          return {
+            tenantId: "org_real",
+            actorId: "u_impersonated",
+            roles: ["employee"],
+            channel: "web",
+            correlationId,
+          };
+        },
+        async resolveDetailed(_p, _inst, correlationId, channel) {
+          return {
+            ok: true,
+            context: {
+              tenantId: "org_real",
+              actorId: "u_impersonated",
+              roles: ["employee"],
+              channel,
+              correlationId,
+            },
+          };
+        },
+      },
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst_real" },
+      }),
+      entitledTenants: new Set(["org_real"]),
+      grants: new Map([["org_real:u_real", new Set(["knowledge.read"])]]),
+      intentClassifier: { classify: classifierSpy },
+      onExecution,
+    });
+
+    const res = await invokeApi(app, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer oidc-valid-jwt",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(res.status).toBe(403);
+    expect((res.body.error as { code: string }).code).toBe("tenant_context_missing");
+    expect(classifierSpy).not.toHaveBeenCalled();
+    expect(onExecution).not.toHaveBeenCalled();
   });
 });
