@@ -1,50 +1,74 @@
 # M1-06 Implementation & Security Remediation Report — Request Gateway and Platform Orchestration
 
-**Date:** 2026-12-10  
-**Project:** NAVOSYS Intelligent Operations Platform (NIOP)  
-**Repository:** `shubhAbbey/niop` (`C:\Users\Shubham\OneDrive\Desktop\NIOP\niop-mvp1`)  
-**Branch:** `test_dev`  
-**Starting Baseline Commit (`HEAD` & `origin/test_dev`):** `90ee0190723d966ff89911a6d457c79c6bb527bc`  
-**Milestone:** M1-06 — Request Gateway and Platform Orchestration (Canonical Phase 5)  
-**Accepted Dependencies:** M1-00, M1-01, M1-02, M1-03, M1-04, and M1-05 (M1-05 owner-accepted 2026-12-10; recorded without code changes in [M1-05_IMPLEMENTATION_REPORT.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/reports/M1-05_IMPLEMENTATION_REPORT.md) and [NIOP_MVP1_REQUIREMENT_TRACEABILITY.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md))  
-**Status:** **Second-Cycle Security & API Integration Remediation Complete & Locally Verified — Pending Independent Review and Explicit Owner Acceptance (Not Self-Accepted)**
+- **Date:** 2026-12-14
+- **Project:** NAVOSYS Intelligent Operations Platform (NIOP)
+- **Repository:** `shubhAbbey/niop` (`C:\Users\Shubham\OneDrive\Desktop\NIOP\niop-mvp1`)
+- **Branch:** `test_dev`
+- **Parent Accepted Baseline Commit:** `90ee0190723d966ff89911a6d457c79c6bb527bc`
+- **Current Starting & Local `HEAD` Commit:** `66b9d392ec9a696a66341d43ea80d80cb4af8c13` (matches `origin/test_dev`)
+- **Milestone:** M1-06 — Request Gateway and Platform Orchestration (Canonical Phase 5)
+- **Accepted Dependencies:** M1-00, M1-01, M1-02, M1-03, M1-04, and M1-05 (M1-05 owner-accepted 2026-12-10; recorded without code changes in [M1-05_IMPLEMENTATION_REPORT.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/reports/M1-05_IMPLEMENTATION_REPORT.md) and [NIOP_MVP1_REQUIREMENT_TRACEABILITY.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md))
+- **Status:** **Final Security Correction Cycle Complete & Locally Verified — Pending Independent Review and Explicit Owner Acceptance (Not Self-Accepted)**
 
 ---
 
 ## 1. Repository State, Scope Control & Git Confirmations
-- **Git State:** `test_dev` at `HEAD = 90ee0190723d966ff89911a6d457c79c6bb527bc` (matches `origin/test_dev`). All M1-06 implementation, remediation, test, and documentation changes remain local and uncommitted on `test_dev`.
-- **No Git Operations Performed:** Zero `commit`, `push`, `pull`, `merge`, `rebase`, `reset`, `clean`, `stash`, or branch operations were executed.
-- **No Predecessor Source Modifications & No Out-of-Scope Work:** Accepted M1-01–M1-05 source code remains untouched. No M1-07 workflow engine, M1-08 approval/broker engine, M1-09 durable storage/queues (`ADR-008` Option A preserved), live external connectors (Teams/Slack/Graph/Google), concrete AI providers (M1-11), or UI consoles (M1-13) were implemented.
+- **Git State:** `test_dev` at `HEAD = 66b9d392ec9a696a66341d43ea80d80cb4af8c13` (parent accepted M1-05 baseline `90ee0190723d966ff89911a6d457c79c6bb527bc`). All Final Security Correction Cycle changes remain local and uncommitted on `test_dev`.
+- **No Unauthorized Git Operations:** Zero `commit`, `amend`, `push`, `pull`, `fetch`, `merge`, `rebase`, `reset`, `clean`, `stash`, or branch operations were executed.
+- **No Predecessor Source Modifications & No Out-of-Scope Work:** Accepted M1-01–M1-05 source code remains untouched. No M1-07 workflow engine, M1-08 tool broker or approval persistence, M1-09 durable PostgreSQL/Redis adapters (`ADR-008` Option A preserved), live external connectors (Teams/Slack/Graph/Google), concrete AI providers (M1-11), or UI consoles (M1-13) were implemented.
 
 ---
 
-## 2. Independent-Review Findings & Remediations (Cycles 1 & 2)
-
-### First-Cycle Security Findings (Preserved)
-1. **Finding 1 (Critical) — Approval-Required Actions Non-Executable ([preflight.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/preflight.ts), [gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts), [index.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/index.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):** `RequestGateway` halts before execution whenever `preflight.requiresApproval === true` and returns `{ status: "approval_required", httpStatus: 403, reasonCode: "approval_required", requiresApproval: true, policyIds, obligations, intent, preflight, errorEnvelope }` with `0` `executionPort.execute` calls. `PlatformOrchestrator.handle()` stops similarly, and `apps/api/src/main.ts` enforces an explicit `"approval_required_non_executable"` guard inside `executionPort.execute()`.
-2. **Finding 2 (Critical) — Mandatory Authentication Provenance ([gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):** `GatewayIdentityAuthenticatorPort.verifyProvenance(proof, context): boolean` is mandatory at compile time and runtime; missing verifiers, missing `verifiedProof`, thrown exceptions, non-`true` results, and context mismatches fail closed (`401`) prior to classification or execution. `apps/api/src/main.ts` verifies `WeakMap` provenance backed by M1-02 `deriveVerifiedTenantContext(authResult)` plus `tenantId`, `actorId`, `channel`, `correlationId`, and `roles` equality.
-3. **Finding 5 & Additional Finding (High / Medium) — Authoritative Capability Registry & Deep Preflight Immutability ([preflight.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/preflight.ts), [gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts)):** `evaluateMultiCapabilityPreflight` resolves all proposed capabilities against `CapabilityDefinitionRegistryPort` (`InMemoryCapabilityDefinitionRegistry`), derives authoritative `moduleId`, `requiredPermissions`, `requiredIntegrations`, `resourceType`/`resourceId`, `riskLevel`, and `requiresApproval`, rejects unknown/ambiguous/incomplete definitions and classifier risk downgrades, ignores classifier omissions of permissions/integrations, and returns deeply frozen snapshots independent of caller/classifier references.
-
-### Second-Cycle Blockers Remediated
-1. **Entitlement Fail-Closed Resolution ([main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):**
-   - **Root Cause:** Presence of `options.authorizationService` or default `org_demo` dev fixture could satisfy entitlement when explicit entitlement config was absent alongside custom `authorizationService` or `grants`.
-   - **Fix:** Removed any `options.authorizationService` entitlement inference. `readiness.isEntitled()` requires either `options.entitlementService` (inside `try/catch`, strict `=== true`) or `options.entitledTenants.has(tenantId)`. When neither is supplied, only uncustomized non-production demo wiring (`useExplicitDevDemoEntitlement = !isProduction && !options.authorizationService && !options.grants`) permits demo `org_demo`; `production` mode and any configuration supplying custom `authorizationService` or `grants` without explicit entitlement fail closed (`false` -> `capability_not_enabled`, `0` executions).
-   - **In-Memory MVP Entitlement Configuration:** Under `ADR-008` Option A, callers enable tenant entitlements on `createNiopApiApp()` exclusively via `options.entitlementService` (`EntitlementServicePort`, e.g., `@niop/module-sdk` `TenantEntitlementManager`) or `options.entitledTenants: ReadonlySet<string>`.
-2. **Mandatory `RequestGateway` API Dependency Wiring ([main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):**
-   - **Root Cause:** API gateway construction previously used an unsafe `as ChannelBoundaryVerifierPort` cast around `requireChannelVerifier` and risked partial/missing `channelVerifier` wiring.
-   - **Fix:** Removed `requireChannelVerifier` from `NiopApiOptions`. `createNiopApiApp()` always constructs `new RequestGateway(...)` with concrete, typed `channelAdapter`, `channelVerifier` (no type cast), `capabilityRegistry` (`options.capabilityRegistry ?? createDefaultCapabilityRegistry()`), M1-02 `identityAuthenticator` + mandatory `verifyProvenance`, `readiness`, `authorizationService`, `auditSink`, and `executionPort`.
-3. **WebChannelAdapter Contract & Cryptographic Web Channel Trust Boundary ([channel.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/channel.ts), [index.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/index.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):**
-   - **Root Cause:** Earlier docs/code differed on `WebChannelAdapterOptions` (`requireVerifier` vs mandatory `verifier`), and a previous header heuristic checked `content-type` / `Authorization: Bearer` instead of an authentic channel boundary.
-   - **Fix:**
-     - Removed `requireVerifier` from `WebChannelAdapterOptions` and `NiopApiOptions`; declared `verifier: ChannelBoundaryVerifierPort` on `WebChannelAdapterOptions` while keeping runtime fail-closed guards (`channel_verifier_missing`) when omitted by untyped callers.
-     - Implemented cryptographic `HmacChannelBoundaryVerifier` + `createWebChannelSignatureHeaders` in [channel.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/channel.ts), validating HMAC-SHA256 signature (`x-niop-channel-signature` over `${channelId}:${timestamp}:${nonce}:${rawBodyText}` with `crypto.timingSafeEqual`), server channel ID binding, timestamp freshness (`±300s` default), and ephemeral in-memory nonce replay tracking (`ADR-008` Option A).
-     - In `apps/api/src/main.ts`, removed all `content-type`/`Bearer` channel heuristics. When `options.channelVerifier` or `options.channelSigningSecret` (or `NIOP_WEB_CHANNEL_SECRET` in direct server entrypoint) is configured, the API verifies every inbound request through that configured verifier; when neither is configured, `createFailClosedUnconfiguredChannelVerifier()` rejects every `/v1/requests` call with `401 authentication_required` (`channel_verifier_missing`) and `0` identity lookups, `0` classification, and `0` execution.
-     - Verified normalized envelopes remain bound via module-private `WeakMap` (`verifiedChannelEnvelopes`, unexported from package root); `processEnvelope()` and `RequestGatewayPort.accept()` fail closed on unsealed envelopes lacking verified `channelEvidence`.
-   - **Actual Trust Boundary & Explicit Limitations:** `HmacChannelBoundaryVerifier` proves only that a request payload for the server-configured `"web"` channel was signed within the replay window by a holder of the configured BFF/edge `channelSigningSecret`. Plain HTTP headers (`content-type`, `Authorization` presence) do not prove channel authenticity. M1-02 user authentication still runs separately inside `IdentityAuthenticationPipeline` + `deriveVerifiedTenantContext`. External Teams/Slack/Graph/Google connectors are not implemented.
+## 2. Preserved Prior Remediation Controls (Cycles 1 & 2)
+1. **Non-Executable Approval Gate ([preflight.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/preflight.ts), [gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):** Any approval-required capability or policy obligation halts prior to execution with `status: "approval_required"`, `httpStatus: 403`, and `0` execution invocations.
+2. **Mandatory Authentication Provenance ([gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):** `GatewayIdentityAuthenticatorPort.verifyProvenance(proof, context)` is mandatory and backed by M1-02 `WeakMap`-sealed `deriveVerifiedTenantContext(authResult)`.
+3. **Authoritative Capability Registry & Deep Preflight Immutability ([preflight.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/preflight.ts)):** All capabilities resolve from trusted `CapabilityDefinitionRegistryPort` definitions with deep `Object.freeze` snapshots and zero classifier privilege/permission/integration downgrades.
+4. **Fail-Closed Entitlement Configuration ([main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)):** Entitlements never infer from `AuthorizationServicePort` or `grants`, requiring explicit `entitlementService` or `entitledTenants` outside uncustomized dev fixtures.
 
 ---
 
-## 3. Modified & Created Files Inventory
+## 3. Final Security Correction Cycle Remediations (5 Findings)
+
+### Finding 1 — Cryptographic Binding Between Signed Body and Normalized Envelope
+- **Files:** [channel.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/channel.ts), [gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts), [index.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/index.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)
+- **Remediation:**
+  - `apps/api/src/main.ts` reads only raw UTF-8 wire bytes via `readRawBodyText(req)` without pre-parsing caller JSON and hands `{ rawBodyText, headers, requestId, correlationId, ... }` to `RequestGateway.processRawEvent()`.
+  - `WebChannelAdapter.verifyAndNormalize` executes HMAC verification strictly on the exact `rawBodyText` first, then parses JSON exclusively from the verified `rawBodyText`, compares canonical JSON (`canonicalJsonStringify`) against `body` if both were supplied (failing closed with `signed_body_mismatch` on mismatch), and constructs the sealed `RequestEnvelope` from verified wire bytes.
+  - Added `canonicalizeRequestEnvelope` and `createNormalizedEnvelopeSignatureHeaders` binding every canonical `RequestEnvelope` field (`requestId`, `channel`, `externalActorRef`, `installationRef`, `text`, `receivedAt`, `correlationId`, `attachmentRefs`, `locale`, `replyRef`, `clientRequestId`).
+  - `RequestGateway.processEnvelope()` sets `isEnvelopeVerification: true` and runs descriptor-safe `inspectPlainOwnRecord` on `channelEvidence` (rejecting non-plain objects, accessors, and revoked Proxies as `invalid_channel_evidence`). `HmacChannelBoundaryVerifier.verify()` refuses `rawBodyText`-only substitution when `isEnvelopeVerification === true` and checks `requestId`/`correlationId` identity binding (`channel_evidence_identity_mismatch`).
+
+### Finding 2 — Tenant-Scoped Module Activation & Integration Readiness
+- **File:** [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)
+- **Remediation:**
+  - Added explicit tenant-scoped lifecycle configuration (`moduleLifecycleService` / `activeModulesByTenant?: ReadonlyMap<string, ReadonlySet<string>>` + `tenantResourceResolver`) to `NiopApiOptions`.
+  - Separated module catalog presence/approval, tenant-scoped activation, tenant entitlement, integration readiness, and RBAC permission checks: `readiness.isModuleEnabled()` evaluates `moduleLifecycleService.checkReadiness()` when configured, else checks `options.activeModulesByTenant` (both respecting module approval/suspension/capability membership), else restricts the in-memory dev demo fixture strictly to `!isProduction && tenantId === "org_demo" && moduleId === "knowledge-assistant"`. Production tenants, non-demo tenants, and non-demo modules (such as `it-helpdesk`) fail closed (`module_suspended` / `module_disabled`) unless explicitly activated.
+  - Removed the hardcoded `integrationId === "knowledge.query"` shortcut in `readiness.isIntegrationReady()`: whenever `integrationReadiness` is absent or throws, required integrations fail closed (`false` -> `dependency_unavailable`).
+
+### Finding 3 — Authoritative Workflow, Agent, Read-Only & Resource Routing
+- **Files:** [preflight.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/preflight.ts), [gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)
+- **Remediation:**
+  - `TrustedCapabilityDefinition` carries authoritative `workflowId` (required at both `InMemoryCapabilityDefinitionRegistry` registration and `evaluateMultiCapabilityPreflight` runtime, else `"routing_unavailable"` -> `dependency_unavailable`) and optional `agentId`. `createDefaultCapabilityRegistry()` assigns explicit `workflowId`/`agentId` values while classifier output contains zero routing hints (`workflowId`, `agentId`, `readOnly`).
+  - `evaluateMultiCapabilityPreflight` produces a deeply frozen `preflight.routing: TrustedRoutingSnapshot` (`workflowId`, `agentId`, `readOnly` derived exclusively from every capability having `riskLevel === "read"`). `RequestGateway.createAuthoritativeIntentSnapshot` and `apps/api/src/main.ts` read routing and API `agent` fields strictly from `preflight.routing` — never from classifier properties.
+  - Introduced `TenantResourceResolverPort`: fixed `trustedDef.resourceId` values are validated via `tenantResourceResolver` when supplied, and classifier-proposed `resourceId` hints require `tenantResourceResolver.resolveResource()` confirmation matching `tenantContext.tenantId` (failing closed with `untrusted_resource_reference` / `cross_tenant_resource_denied` otherwise).
+
+### Finding 4 — Replay Cache Capacity Exhaustion Fail-Closed Behavior
+- **File:** [channel.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/channel.ts)
+- **Remediation:**
+  - `HmacChannelBoundaryVerifier` constructor validates positive integer bounds for `maxClockSkewMs` (`1..86_400_000`) and `maxReplayEntries` (`1..1_000_000`), throwing explicit errors on non-integers, `<= 0`, `NaN`/`Infinity`, or out-of-range limits.
+  - Ephemeral replay tracking (`seenNonces: Map<string, number>`) prunes expired entries before capacity checks, validates HMAC and timestamp skew before recording a nonce, rejects duplicate nonces with `channel_replay_detected`, and fails closed with `channel_replay_capacity_exceeded` whenever unexpired entries reach `maxReplayEntries` — never evicting unexpired nonces.
+
+### Finding 5 — Safe Execution & Audit Failure Containment
+- **Files:** [gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts), [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)
+- **Remediation:**
+  - `RequestGateway` wraps preflight, brand resolution, pre/post audit persistence, and downstream execution in non-leaking fail-closed boundaries. `recordAudit()` returns `Promise<boolean>` cleanly and never throws or recurses.
+  - If a configured `AuditSinkPort` fails during pre-execution `gateway.request.authorized` recording, execution does **not** run (`0` executions) and the gateway returns `{ status: "denied", httpStatus: 500, reasonCode: "internal_error", reason: "audit_recording_failed", errorEnvelope }`.
+  - Async rejections or synchronous throws inside `executionPort.execute()` return `{ status: "denied", httpStatus: 500, reasonCode: "internal_error", reason: "execution_failed", errorEnvelope }` without exposing exception text/stack traces or fabricating an `executionId`.
+  - Post-execution audit failures (`gateway.request.accepted`) preserve `status: "accepted"` with honest `auditRecorded: false`.
+  - `apps/api/src/main.ts` wraps `handleRequest` in a top-level `try/catch` returning sanitized `500` `ApiErrorEnvelope` (`internal_error`) and sanitizes body-stream failure details (`request_body_too_large` / `invalid_body`) so internal error messages never leak.
+
+---
+
+## 4. Modified Files Inventory
 - [channel.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/channel.ts)
 - [preflight.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/preflight.ts)
 - [gateway.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/src/gateway.ts)
@@ -53,48 +77,41 @@
 - [README.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/packages/platform-orchestrator/README.md)
 - [main.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.ts)
 - [main.test.ts](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/apps/api/src/main.test.ts)
-- [M1-05_IMPLEMENTATION_REPORT.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/reports/M1-05_IMPLEMENTATION_REPORT.md) (M1-05 owner-acceptance closeout only)
 - [NIOP_MVP1_REQUIREMENT_TRACEABILITY.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md)
 - [M1-06_IMPLEMENTATION_REPORT.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/reports/M1-06_IMPLEMENTATION_REPORT.md)
 
 ---
 
-## 4. Regression Tests Added & Updated
-- **Updated Test Expectations (Section 10):**
-  - `apps/api/src/main.test.ts`: `createTestApi` & `invokeApi` explicitly sign HTTP requests using `TEST_WEB_CHANNEL_SECRET` + `createWebChannelSignatureHeaders` when channel signing is configured (`channelSecret: null` bypasses signing to test fail-closed unauthenticated/unconfigured channel behavior); `policyApi` (`entitledTenants: new Set(["org_demo"])`) and M1-06 direct `createNiopApiApp` setups explicitly supply `channelSigningSecret` / `entitledTenants` where testing downstream stages.
-  - `packages/platform-orchestrator/src/index.test.ts`: Direct plain `RequestEnvelope` submissions without a WeakMap adapter seal or verified `channelEvidence` assert fail-closed denial (`missing_channel_verification_evidence`).
-- **Regression Test Suite Coverage:**
-  - `enforces exact canonical pipeline order and multi-capability preflight before execution` (`index.test.ts`)
-  - `fails closed on channel verification errors before identity, classifier, or execution` (`index.test.ts`)
-  - `blocks approval-required single and multi-capability requests before execution and prevents PlatformOrchestrator approval execution (Finding 1)` (`index.test.ts`)
-  - `enforces mandatory authentication provenance verification and rejects missing, invalid, throwing, or mismatched provenance (Finding 2)` (`index.test.ts`)
-  - `blocks normalized-envelope verification bypasses across processEnvelope and RequestGatewayPort.accept (Finding 3)` (`index.test.ts`)
-  - `ignores/rejects classifier security downgrades, enforces trusted capability definitions, and deeply freezes preflight snapshots (Finding 5 & Immutability)` (`index.test.ts`)
-  - `enforces HmacChannelBoundaryVerifier signature, clock-skew expiry, replay protection, and WebChannelAdapter runtime verifier requirement (Corrections C & D)` (`index.test.ts`)
-  - `exposes /v1/health with explicit ephemeral ADR-008 metadata and routes channel failures before identity lookup` (`main.test.ts` — includes failing closed when `createNiopApiApp()` lacks `channelVerifier`/`channelSigningSecret`)
-  - `verifies HMAC web-channel signatures and blocks missing/invalid/replayed/wrong-channel signatures before identity lookup` (`main.test.ts`)
-  - `denies multi-capability API requests cleanly when any capability fails readiness, entitlement, or permission without partial execution` (`main.test.ts`)
-  - `fails entitlement closed when custom authorizationService or production lacks explicit entitlement config, or when entitlement throws (Finding 4)` (`main.test.ts` — covers custom authz without entitlement in dev/prod, throwing entitlement, false entitlement with active module + RBAC grant, grants without entitlement, and explicit `entitlementService` success)
-  - `refuses execution on approval-required capabilities at the HTTP API boundary and rejects unknown capabilities (Findings 1 & 5)` (`main.test.ts`)
-  - `blocks authentication provenance mismatches at the API boundary with zero classification or execution` (`main.test.ts`)
+## 5. Regression Tests Added & Verified Coverage
+- `@niop/platform-orchestrator` (`packages/platform-orchestrator/src/index.test.ts` — 21 tests):
+  - `cryptographically binds signed raw bytes to normalized RequestEnvelope fields and blocks envelope tampering or rawBodyText substitution (Final Cycle Finding 1)`
+  - `enforces fail-closed non-evicting replay protection and strict capacity limits (Final Cycle Finding 4)`
+  - `ignores classifier workflow/agent/readOnly/resourceId hints and enforces authoritative registry & tenant resource binding (Final Cycle Finding 3)`
+  - `contains execution throws, pre/post audit failures, and never leaks internal error details or fabricates executionId (Final Cycle Finding 5)`
+  - Preserved tests for canonical pipeline ordering, channel failure short-circuiting, approval gate refusal, mandatory provenance verification, WeakMap envelope seal / unsealed rejection, and deep preflight immutability.
+- `@niop/api` (`apps/api/src/main.test.ts` — 22 tests; 26 total across `@niop/api`):
+  - `enforces fail-closed tenant-scoped module activation and removes hardcoded integration shortcuts (Final Cycle Finding 2)`
+  - `enforces raw-byte HMAC binding, authoritative API routing, and safe error/audit containment (Final Cycle Findings 1, 3, 5)`
+  - Updated legacy production tenant fixtures (`org_a`/`org_b`, `org_acme`, `org_injected`) and multi-capability fixtures to supply explicit `activeModulesByTenant` under strict tenant-scoped activation, and added `workflowId` to test registry definitions.
 
 ---
 
-## 5. Latest Verification Results
+## 6. Verification Command Results
 
 | Command | Exit Code | Actual Result |
 |---|---:|---|
 | `pnpm --dir niop-mvp1 build` | `0` | Built all 9 TypeScript workspace projects (`packages/*` + `apps/api`). |
 | `pnpm --dir niop-mvp1 typecheck` | `0` | Strict `tsc --noEmit` passed across all 9 TypeScript projects. |
-| `pnpm --dir niop-mvp1 test` | `0` | **17 test files, 116 tests passed, 0 failed, 0 skipped** (`@niop/core-contracts`: 4, `@niop/storage-ports`: 3, `@niop/integration-sdk`: 3, `@niop/workflow-sdk`: 3, `@niop/authorization`: 31, `@niop/platform-orchestrator`: **17**, `@niop/module-sdk`: 12, `@niop/agent-sdk`: 16, `@niop/api`: **24**, `tests/architecture.test.ts`: 3). |
+| `pnpm --dir niop-mvp1 test` | `0` | **16 test files, 122 tests passed, 0 failed, 0 skipped** (`@niop/core-contracts`: 4, `@niop/storage-ports`: 3, `@niop/integration-sdk`: 3, `@niop/workflow-sdk`: 3, `@niop/authorization`: 31 across 4 files, `@niop/platform-orchestrator`: **21**, `@niop/module-sdk`: 12 across 2 files, `@niop/agent-sdk`: 16 across 2 files, `@niop/api`: **26** across 3 files, `tests/architecture.test.ts`: 3). |
 | `pnpm --dir niop-mvp1 test:architecture` | `0` | 1 test file, 3 passed, 0 failed, 0 skipped. |
-| `pnpm --dir niop-mvp1 --filter @niop/platform-orchestrator test` | `0` | 1 test file, 17 passed, 0 failed, 0 skipped. |
-| `pnpm --dir niop-mvp1 --filter @niop/api test` | `0` | 3 test files, 24 passed, 0 failed, 0 skipped. |
+| `pnpm --dir niop-mvp1 --filter @niop/platform-orchestrator test` | `0` | 1 test file, 21 passed, 0 failed, 0 skipped. |
+| `pnpm --dir niop-mvp1 --filter @niop/api test` | `0` | 3 test files, 26 passed, 0 failed, 0 skipped. |
 | `git -C niop-mvp1 diff --check` | `0` | Clean (zero whitespace errors or conflict markers). |
 
 ---
 
-## 6. Remaining Limitations & Release Classification
-- HTTP API tests invoke `app.handleRequest` in-process (no live TCP listening inside sandbox); Python `apps/ai-service` tests remain outside M1-06 scope.
-- Ephemeral process-local storage under `ADR-008` Option A; M1-07 workflow engine, M1-08 tool broker & approval engine/persistence, M1-09 durable PostgreSQL/Redis adapters, M1-11 live LLM classification, live external channel connectors (Teams/Slack/Graph/Google), and M1-13 UI consoles remain pending in their scheduled milestones.
-- **Status:** **READY FOR INDEPENDENT REVIEW** (not self-accepted; pending explicit human owner acceptance).
+## 7. Constraints, Limitations & Release Classification
+- **ADR-008 Option A Preserved:** Storage and replay/lifecycle caches remain strictly process-local, in-memory, and explicitly ephemeral; `/v1/health` continues to report `persistence: "in-memory"` and `durability: "ephemeral"`.
+- **Execution Environment Limits:** HTTP API tests invoke `app.handleRequest` in-process without live network socket binding; Python `apps/ai-service` tests are outside M1-06 scope. Live external channel connectors, M1-07 workflow runtime, M1-08 tool broker & approval engine, M1-09 durable PostgreSQL/Redis adapters, M1-11 live LLMs, and M1-13 UI consoles remain out of scope.
+- **Release Classification:** Development / M1-06 corrective baseline only — not Demonstration, Pilot, or Production ready.
+- **Acceptance Status:** **Pending Independent Review and Explicit Owner Acceptance (Not Self-Accepted).**

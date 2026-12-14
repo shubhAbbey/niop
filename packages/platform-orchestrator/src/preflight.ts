@@ -46,6 +46,9 @@ export interface IntentCapabilityRequirement extends CapabilityRequirement {
   readonly resourceId?: Identifier;
   readonly riskLevel?: RiskLevel;
   readonly requiresApproval?: boolean;
+  readonly workflowId?: string;
+  readonly agentId?: string;
+  readonly readOnly?: boolean;
 }
 
 export interface MultiCapabilityClassifiedIntent {
@@ -61,8 +64,9 @@ export interface MultiCapabilityClassifiedIntent {
 
 /**
  * Tool-free intent classifier port. Implementations must only propose intents;
- * authoritative permissions, integrations, resource constraints, risk level, and
- * approval requirements are always derived from `CapabilityDefinitionRegistryPort`.
+ * authoritative permissions, integrations, resource constraints, risk level,
+ * approval requirements, and routing targets are derived from server-owned
+ * `CapabilityDefinitionRegistryPort` and `TenantResourceResolverPort`.
  */
 export interface IntentClassifierPort {
   classify(input: IntentClassificationInput): Promise<MultiCapabilityClassifiedIntent | undefined>;
@@ -80,6 +84,8 @@ export interface TrustedCapabilityDefinition {
   readonly resourceId?: Identifier;
   readonly riskLevel: RiskLevel;
   readonly requiresApproval?: boolean;
+  readonly workflowId?: string;
+  readonly agentId?: string;
 }
 
 export type CapabilityDefinitionLookupResult =
@@ -99,6 +105,32 @@ export interface CapabilityDefinitionRegistryPort {
   resolveCapability(capabilityId: string): CapabilityDefinitionLookupResult;
 }
 
+export interface TenantResourceResolutionResult {
+  readonly allowed: boolean;
+  readonly resourceId?: Identifier;
+  readonly resourceTenantId?: Identifier;
+  readonly reasonCode?: string;
+}
+
+/**
+ * Trusted server-owned resolver validating whether an actor/tenant may target
+ * a proposed resource identifier within `tenantContext.tenantId`.
+ */
+export interface TenantResourceResolverPort {
+  resolveResource(input: {
+    readonly tenantContext: TenantContext;
+    readonly capability: string;
+    readonly resourceType: string;
+    readonly proposedResourceId: Identifier;
+  }): Promise<TenantResourceResolutionResult>;
+}
+
+export interface TrustedRoutingSnapshot {
+  readonly workflowId: string;
+  readonly agentId?: string;
+  readonly readOnly: boolean;
+}
+
 function cloneAndFreezeTrustedDefinition(def: TrustedCapabilityDefinition): TrustedCapabilityDefinition {
   return Object.freeze({
     capability: def.capability.trim(),
@@ -109,6 +141,8 @@ function cloneAndFreezeTrustedDefinition(def: TrustedCapabilityDefinition): Trus
     ...(def.resourceId !== undefined ? { resourceId: def.resourceId.trim() } : {}),
     riskLevel: def.riskLevel,
     requiresApproval: def.requiresApproval === true || def.riskLevel === "high_impact",
+    ...(def.workflowId !== undefined ? { workflowId: def.workflowId.trim() } : {}),
+    ...(def.agentId !== undefined ? { agentId: def.agentId.trim() } : {}),
   });
 }
 
@@ -127,6 +161,12 @@ function isValidTrustedDefinition(candidate: unknown): candidate is TrustedCapab
     return false;
   }
   if (def.resourceId !== undefined && !isNonBlank(def.resourceId)) {
+    return false;
+  }
+  if (def.workflowId !== undefined && !isNonBlank(def.workflowId)) {
+    return false;
+  }
+  if (def.agentId !== undefined && !isNonBlank(def.agentId)) {
     return false;
   }
   if (!Array.isArray(def.requiredPermissions) || def.requiredPermissions.length === 0) {
@@ -226,6 +266,7 @@ export type MultiCapabilityPreflightResult =
       readonly policyIds: readonly string[];
       readonly requiresApproval: boolean;
       readonly obligations: readonly string[];
+      readonly routing: TrustedRoutingSnapshot;
     }
   | {
       readonly allowed: false;
@@ -243,6 +284,7 @@ export interface PreflightEvaluationInput {
   readonly capabilityRegistry: CapabilityDefinitionRegistryPort;
   readonly readiness: CapabilityReadinessPort;
   readonly authorizationService: AuthorizationServicePort;
+  readonly tenantResourceResolver?: TenantResourceResolverPort;
   readonly mfaAssurance?: MfaAssuranceStatus;
 }
 
@@ -255,6 +297,8 @@ function freezeCapabilitySnapshot(cap: {
   readonly resourceId?: Identifier;
   readonly riskLevel: RiskLevel;
   readonly requiresApproval: boolean;
+  readonly workflowId: string;
+  readonly agentId?: string;
 }): IntentCapabilityRequirement {
   return Object.freeze({
     moduleId: cap.moduleId,
@@ -265,6 +309,9 @@ function freezeCapabilitySnapshot(cap: {
     ...(cap.resourceId !== undefined ? { resourceId: cap.resourceId } : {}),
     riskLevel: cap.riskLevel,
     requiresApproval: cap.requiresApproval,
+    workflowId: cap.workflowId,
+    ...(cap.agentId !== undefined ? { agentId: cap.agentId } : {}),
+    readOnly: cap.riskLevel === "read",
   });
 }
 
@@ -296,17 +343,25 @@ function denyPreflight(input: {
 
 /**
  * Evaluates EVERY classified intent proposal against the authoritative
- * `CapabilityDefinitionRegistryPort`, then verifies module status, tenant entitlement,
- * integration readiness, RBAC permissions, contextual policy, and approval requirements
- * BEFORE any downstream execution starts.
+ * `CapabilityDefinitionRegistryPort` (including server-owned routing targets
+ * and tenant-scoped resource resolution), then verifies module activation,
+ * tenant entitlement, integration readiness, RBAC permissions, contextual policy,
+ * and approval requirements BEFORE any downstream execution starts.
  *
  * Returns a deeply immutable snapshot independent of caller/classifier references.
  */
 export async function evaluateMultiCapabilityPreflight(
   input: PreflightEvaluationInput
 ): Promise<MultiCapabilityPreflightResult> {
-  const { tenantContext, intent, capabilityRegistry, readiness, authorizationService, mfaAssurance } =
-    input;
+  const {
+    tenantContext,
+    intent,
+    capabilityRegistry,
+    readiness,
+    authorizationService,
+    tenantResourceResolver,
+    mfaAssurance,
+  } = input;
 
   if (!isNonBlank(tenantContext.tenantId) || !isNonBlank(tenantContext.actorId)) {
     return denyPreflight({
@@ -342,8 +397,6 @@ export async function evaluateMultiCapabilityPreflight(
     });
   }
 
-  // Snapshot classifier capability proposals safely using descriptor reads so later mutation
-  // of classifier objects cannot affect evaluation or execution snapshots.
   const proposedCaps: Array<{
     readonly capability: string;
     readonly moduleIdHint?: string;
@@ -463,6 +516,16 @@ export async function evaluateMultiCapabilityPreflight(
 
     const trustedDef = cloneAndFreezeTrustedDefinition(lookup.definition);
 
+    // Authoritative routing target must come exclusively from trusted capability definition.
+    if (!isNonBlank(trustedDef.workflowId)) {
+      return denyPreflight({
+        reasonCode: "dependency_unavailable",
+        reason: "routing_unavailable",
+        failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+        policyIds: [],
+      });
+    }
+
     // Classifier cannot redirect capability to another module.
     if (proposed.moduleIdHint !== undefined && proposed.moduleIdHint !== trustedDef.moduleId) {
       return denyPreflight({
@@ -473,7 +536,7 @@ export async function evaluateMultiCapabilityPreflight(
       });
     }
 
-    // Classifier cannot alter resource type or locked resource constraint.
+    // Classifier cannot alter resource type.
     if (
       proposed.resourceTypeHint !== undefined &&
       proposed.resourceTypeHint !== trustedDef.resourceType
@@ -485,17 +548,91 @@ export async function evaluateMultiCapabilityPreflight(
         policyIds: [],
       });
     }
-    if (
-      trustedDef.resourceId !== undefined &&
-      proposed.resourceIdHint !== undefined &&
-      proposed.resourceIdHint !== trustedDef.resourceId
-    ) {
-      return denyPreflight({
-        reasonCode: "validation_failed",
-        reason: "classifier_resource_mismatch",
-        failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
-        policyIds: [],
-      });
+
+    // Resolve resource ID exclusively from authoritative definition or trusted tenant-scoped resolver.
+    let effectiveResourceId: Identifier | undefined = trustedDef.resourceId;
+    if (trustedDef.resourceId !== undefined) {
+      if (proposed.resourceIdHint !== undefined && proposed.resourceIdHint !== trustedDef.resourceId) {
+        return denyPreflight({
+          reasonCode: "validation_failed",
+          reason: "classifier_resource_mismatch",
+          failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+          policyIds: [],
+        });
+      }
+      if (tenantResourceResolver && typeof tenantResourceResolver.resolveResource === "function") {
+        let fixedOutcome: TenantResourceResolutionResult;
+        try {
+          fixedOutcome = await tenantResourceResolver.resolveResource({
+            tenantContext,
+            capability: trustedDef.capability,
+            resourceType: trustedDef.resourceType,
+            proposedResourceId: trustedDef.resourceId,
+          });
+        } catch {
+          return denyPreflight({
+            reasonCode: "permission_denied",
+            reason: "resource_resolution_failed",
+            failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+            policyIds: [],
+          });
+        }
+        if (
+          !fixedOutcome ||
+          fixedOutcome.allowed !== true ||
+          !isNonBlank(fixedOutcome.resourceId) ||
+          (fixedOutcome.resourceTenantId !== undefined &&
+            fixedOutcome.resourceTenantId !== tenantContext.tenantId)
+        ) {
+          return denyPreflight({
+            reasonCode: "permission_denied",
+            reason: fixedOutcome?.reasonCode ?? "cross_tenant_resource_denied",
+            failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+            policyIds: [],
+          });
+        }
+        effectiveResourceId = fixedOutcome.resourceId.trim();
+      }
+    } else if (proposed.resourceIdHint !== undefined) {
+      if (!tenantResourceResolver || typeof tenantResourceResolver.resolveResource !== "function") {
+        return denyPreflight({
+          reasonCode: "permission_denied",
+          reason: "untrusted_resource_reference",
+          failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+          policyIds: [],
+        });
+      }
+      let resourceOutcome: TenantResourceResolutionResult;
+      try {
+        resourceOutcome = await tenantResourceResolver.resolveResource({
+          tenantContext,
+          capability: trustedDef.capability,
+          resourceType: trustedDef.resourceType,
+          proposedResourceId: proposed.resourceIdHint,
+        });
+      } catch {
+        return denyPreflight({
+          reasonCode: "permission_denied",
+          reason: "resource_resolution_failed",
+          failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+          policyIds: [],
+        });
+      }
+      if (
+        !resourceOutcome ||
+        resourceOutcome.allowed !== true ||
+        !isNonBlank(resourceOutcome.resourceId) ||
+        (resourceOutcome.resourceTenantId !== undefined &&
+          resourceOutcome.resourceTenantId !== tenantContext.tenantId)
+      ) {
+        return denyPreflight({
+          reasonCode: "permission_denied",
+          reason: resourceOutcome?.reasonCode ?? "cross_tenant_resource_denied",
+          failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+          policyIds: [],
+        });
+      }
+      effectiveResourceId = resourceOutcome.resourceId.trim();
     }
 
     // Classifier cannot downgrade trusted risk classification.
@@ -513,7 +650,6 @@ export async function evaluateMultiCapabilityPreflight(
       }
     }
 
-    const effectiveResourceId = trustedDef.resourceId ?? proposed.resourceIdHint;
     const capabilityRequiresApproval =
       trustedDef.requiresApproval === true || trustedDef.riskLevel === "high_impact";
     if (capabilityRequiresApproval) {
@@ -605,6 +741,8 @@ export async function evaluateMultiCapabilityPreflight(
         resourceId: effectiveResourceId,
         riskLevel: trustedDef.riskLevel,
         requiresApproval: capabilityRequiresApproval,
+        workflowId: trustedDef.workflowId.trim(),
+        ...(trustedDef.agentId !== undefined ? { agentId: trustedDef.agentId.trim() } : {}),
       })
     );
   }
@@ -685,6 +823,13 @@ export async function evaluateMultiCapabilityPreflight(
     obligations.add("human_approval");
   }
 
+  const primaryCap = normalizedCapabilities[0]!;
+  const routing: TrustedRoutingSnapshot = Object.freeze({
+    workflowId: primaryCap.workflowId!,
+    ...(primaryCap.agentId !== undefined ? { agentId: primaryCap.agentId } : {}),
+    readOnly: normalizedCapabilities.every((cap) => cap.riskLevel === "read"),
+  });
+
   return Object.freeze({
     allowed: true,
     checkedCapabilities: Object.freeze(normalizedCapabilities),
@@ -693,5 +838,6 @@ export async function evaluateMultiCapabilityPreflight(
     policyIds: Object.freeze([...policyIds]),
     requiresApproval,
     obligations: Object.freeze([...obligations]),
+    routing,
   });
 }

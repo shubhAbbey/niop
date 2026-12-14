@@ -18,6 +18,7 @@ import {
   type TenantContext,
 } from "@niop/core-contracts";
 import {
+  inspectPlainOwnRecord,
   isNonEmptyTrimmedString,
   readVerifiedChannelEnvelopeSeal,
   validateAndFreezeRequestEnvelope,
@@ -33,6 +34,7 @@ import {
   type IntentClassifierPort,
   type MultiCapabilityClassifiedIntent,
   type MultiCapabilityPreflightResult,
+  type TenantResourceResolverPort,
 } from "./preflight.js";
 
 export type GatewayIdentityResolutionResult =
@@ -85,6 +87,7 @@ export type GatewayDecisionOutcome =
       readonly executionId: Identifier;
       readonly tenantId: Identifier;
       readonly channel: string;
+      readonly auditRecorded: boolean;
       readonly intent: MultiCapabilityClassifiedIntent;
       readonly preflight: Extract<MultiCapabilityPreflightResult, { allowed: true }>;
       readonly response: PlatformResult;
@@ -117,7 +120,7 @@ export type GatewayDecisionOutcome =
     }
   | {
       readonly status: "denied";
-      readonly httpStatus: 400 | 401 | 403 | 503;
+      readonly httpStatus: 400 | 401 | 403 | 500 | 503;
       readonly requestId: Identifier;
       readonly correlationId: Identifier;
       readonly reasonCode: ApiErrorCode;
@@ -137,6 +140,7 @@ export interface RequestGatewayOptions<TRawEvent = unknown> {
   readonly readiness: CapabilityReadinessPort;
   readonly authorizationService: AuthorizationServicePort;
   readonly executionPort: GatewayExecutionPort;
+  readonly tenantResourceResolver?: TenantResourceResolverPort;
   readonly auditSink?: AuditSinkPort;
   readonly confidenceThreshold?: number;
   readonly resolveBrand?: (tenantId: Identifier) => OrganizationBrand | undefined;
@@ -188,12 +192,14 @@ function freezeValidatedTenantContext(context: unknown, expectedChannel: string)
   });
 }
 
-function mapReasonCodeToHttpStatus(code: ApiErrorCode): 400 | 401 | 403 | 503 {
+function mapReasonCodeToHttpStatus(code: ApiErrorCode): 400 | 401 | 403 | 500 | 503 {
   switch (code) {
     case "validation_failed":
       return 400;
     case "authentication_required":
       return 401;
+    case "internal_error":
+      return 500;
     case "provider_unavailable":
       return 503;
     default:
@@ -216,9 +222,11 @@ function mapChannelFailureToApiCode(reasonCode: string | undefined): ApiErrorCod
     reasonCode === "invalid_channel_signature" ||
     reasonCode === "invalid_channel_evidence" ||
     reasonCode === "invalid_channel_headers" ||
+    reasonCode === "channel_evidence_identity_mismatch" ||
     reasonCode === "channel_timestamp_invalid" ||
     reasonCode === "channel_timestamp_expired" ||
     reasonCode === "channel_replay_detected" ||
+    reasonCode === "channel_replay_capacity_exceeded" ||
     reasonCode === "channel_mismatch" ||
     reasonCode === "invalid_signature"
   ) {
@@ -240,7 +248,7 @@ function buildDeniedMessage(
     case "module_suspended":
       return `${prefix}This capability is currently unavailable because its module is disabled or suspended.`;
     case "dependency_unavailable":
-      return `${prefix}A required integration dependency is unavailable for this organization.`;
+      return `${prefix}A required dependency or routing target is unavailable for this organization.`;
     case "permission_denied":
       return `${prefix}You do not have permission to use this capability.`;
     case "authentication_required":
@@ -252,11 +260,18 @@ function buildDeniedMessage(
       return "Identity provider is currently unavailable.";
     case "validation_failed":
       return "Request validation failed.";
+    case "internal_error":
+      return "Request processing failed due to an internal error.";
     default:
       return "Request denied.";
   }
 }
 
+/**
+ * Constructs an authoritative intent snapshot exclusively from verified preflight
+ * capabilities, permissions, and server-owned routing metadata. Classifier-supplied
+ * `workflowId`, `agentId`, and `readOnly` claims are never copied.
+ */
 function createAuthoritativeIntentSnapshot(
   classified: MultiCapabilityClassifiedIntent,
   preflight: Extract<MultiCapabilityPreflightResult, { allowed: true }>
@@ -271,24 +286,20 @@ function createAuthoritativeIntentSnapshot(
     confidence: classified.confidence,
     capabilities: preflight.checkedCapabilities,
     requiredPermissions: preflight.checkedPermissions,
-    ...(isNonEmptyTrimmedString(classified.workflowId, 256)
-      ? { workflowId: classified.workflowId.trim() }
-      : {}),
-    ...(isNonEmptyTrimmedString(classified.agentId, 256)
-      ? { agentId: classified.agentId.trim() }
-      : {}),
-    ...(typeof classified.readOnly === "boolean" ? { readOnly: classified.readOnly } : {}),
+    workflowId: preflight.routing.workflowId,
+    ...(preflight.routing.agentId !== undefined ? { agentId: preflight.routing.agentId } : {}),
+    readOnly: preflight.routing.readOnly,
   });
 }
 
 /**
  * Product-agnostic M1-06 request gateway boundary enforcing:
- * 1. Mandatory inbound channel verification & normalized request envelope validation
+ * 1. Mandatory inbound channel verification & normalized request envelope binding
  * 2. Server-derived authentication & mandatory provenance verification
  * 3. Tool-free intent classification & confidence gating
- * 4. Authoritative capability resolution & complete multi-capability preflight
+ * 4. Authoritative capability/routing/resource resolution & deeply immutable multi-capability preflight
  * 5. Approval-required non-executable gate prior to downstream execution
- * 6. Deeply immutable execution handoff & fail-closed error/audit routing
+ * 6. Fail-closed pre-execution audit, safe execution error containment, and non-throwing audit recording
  */
 export class RequestGateway<TRawEvent = unknown> {
   private readonly confidenceThreshold: number;
@@ -426,8 +437,6 @@ export class RequestGateway<TRawEvent = unknown> {
       );
     }
 
-    // Ensure the normalized envelope also satisfies the gateway's authoritative channelVerifier
-    // if a non-sealed adapter was injected or adapter used a different verifier.
     const sealedVerification = readVerifiedChannelEnvelopeSeal(
       normalized.envelope,
       this.options.channelAdapter,
@@ -458,7 +467,7 @@ export class RequestGateway<TRawEvent = unknown> {
           return this.denyWithoutContext(
             normalized.envelope.requestId,
             normalized.envelope.correlationId,
-            "authentication_required",
+            mapChannelFailureToApiCode(reason),
             reason,
             [{ issue: sanitizeReasonTag(reason) }]
           );
@@ -492,7 +501,7 @@ export class RequestGateway<TRawEvent = unknown> {
 
   /**
    * Implements `RequestGatewayPort.accept()` using mandatory channel verification
-   * (either sealed adapter provenance or explicit verifiable channel evidence).
+   * (either sealed adapter provenance or explicit verifiable canonical envelope evidence).
    */
   async accept(
     envelope: RequestEnvelope,
@@ -530,8 +539,7 @@ export class RequestGateway<TRawEvent = unknown> {
   /**
    * Processes a normalized `RequestEnvelope` ONLY when backed by either:
    * - an unforgeable WeakMap channel seal minted by this gateway's verified `WebChannelAdapter`, OR
-   * - explicit channel verification evidence accepted by `this.options.channelVerifier`.
-   * Rejects missing verifiers, missing evidence, channel mismatches, and unsealed forged envelopes.
+   * - explicit channel verification evidence cryptographically bound to the canonical envelope.
    */
   async processEnvelope(
     envelope: RequestEnvelope,
@@ -604,7 +612,6 @@ export class RequestGateway<TRawEvent = unknown> {
       );
     }
 
-    // Check unforgeable adapter seal BEFORE trusting the normalized envelope without explicit evidence.
     const adapterSeal = readVerifiedChannelEnvelopeSeal(
       envelope,
       this.options.channelAdapter,
@@ -635,13 +642,35 @@ export class RequestGateway<TRawEvent = unknown> {
         );
       }
 
+      // Inspect caller-supplied channelEvidence safely before calling verifier so Proxies/getters fail closed.
+      const evInspect = inspectPlainOwnRecord(channelEvidence);
+      if (!evInspect.ok) {
+        await this.recordAudit({
+          action: "gateway.channel.verify",
+          resourceType: "request_gateway",
+          resourceId: validated.envelope.requestId,
+          outcome: "denied",
+          reasonCode: "invalid_channel_evidence",
+          correlationId: validated.envelope.correlationId,
+          metadata: { channel: expectedChannel, inspectIssue: evInspect.reasonCode },
+        });
+        return this.denyWithoutContext(
+          validated.envelope.requestId,
+          validated.envelope.correlationId,
+          "authentication_required",
+          "invalid_channel_evidence",
+          [{ issue: "invalid_channel_evidence" }]
+        );
+      }
+
       try {
         const rawResult = await this.options.channelVerifier.verify({
           channelId: expectedChannel,
           rawEvent: validated.envelope,
           requestId: validated.envelope.requestId,
           correlationId: validated.envelope.correlationId,
-          evidence: channelEvidence,
+          evidence: evInspect.values,
+          isEnvelopeVerification: true,
         });
         verification = validateChannelVerificationResult(rawResult, validated.envelope.requestId);
         if (!verification.verified) {
@@ -658,7 +687,7 @@ export class RequestGateway<TRawEvent = unknown> {
           return this.denyWithoutContext(
             validated.envelope.requestId,
             validated.envelope.correlationId,
-            "authentication_required",
+            mapChannelFailureToApiCode(reason),
             reason,
             [{ issue: sanitizeReasonTag(reason) }]
           );
@@ -851,7 +880,12 @@ export class RequestGateway<TRawEvent = unknown> {
       correlationId: trustedContext.correlationId,
     });
 
-    const brand = this.options.resolveBrand?.(trustedContext.tenantId);
+    let brand: OrganizationBrand | undefined;
+    try {
+      brand = this.options.resolveBrand?.(trustedContext.tenantId);
+    } catch {
+      brand = undefined;
+    }
     const orgName = brand?.organizationName ?? "Organization";
     const assistantPrefix = brand?.assistantName ? `${brand.assistantName}: ` : "";
 
@@ -922,15 +956,38 @@ export class RequestGateway<TRawEvent = unknown> {
       };
     }
 
-    // Stage 4: Authoritative capability lookup & complete multi-capability preflight before ANY execution.
-    const preflight = await evaluateMultiCapabilityPreflight({
-      tenantContext: trustedContext,
-      intent: classified,
-      capabilityRegistry: this.options.capabilityRegistry,
-      readiness: this.options.readiness,
-      authorizationService: this.options.authorizationService,
-      mfaAssurance: authResult.mfaStatus,
-    });
+    // Stage 4: Authoritative capability, routing, resource, readiness & policy preflight.
+    let preflight: MultiCapabilityPreflightResult;
+    try {
+      preflight = await evaluateMultiCapabilityPreflight({
+        tenantContext: trustedContext,
+        intent: classified,
+        capabilityRegistry: this.options.capabilityRegistry,
+        readiness: this.options.readiness,
+        authorizationService: this.options.authorizationService,
+        tenantResourceResolver: this.options.tenantResourceResolver,
+        mfaAssurance: authResult.mfaStatus,
+      });
+    } catch {
+      await this.recordAudit({
+        tenantId: trustedContext.tenantId,
+        actorId: trustedContext.actorId,
+        action: "gateway.preflight.evaluate",
+        resourceType: "capability_preflight",
+        resourceId: verifiedEnvelope.requestId,
+        outcome: "failed",
+        reasonCode: "preflight_error",
+        correlationId: trustedContext.correlationId,
+        metadata: { channel: trustedContext.channel },
+      });
+      return this.denyWithContext(
+        verifiedEnvelope.requestId,
+        trustedContext,
+        "internal_error",
+        "preflight_error",
+        brand
+      );
+    }
 
     if (!preflight.allowed) {
       await this.recordAudit({
@@ -1011,14 +1068,73 @@ export class RequestGateway<TRawEvent = unknown> {
       });
     }
 
-    // Stage 6: Allowed-path handoff to downstream execution (deeply immutable snapshots, zero credentials).
-    const execution = await this.options.executionPort.execute({
-      tenantContext: trustedContext,
-      envelope: verifiedEnvelope,
-      intent: frozenIntent,
-      preflight,
-    });
+    // Pre-execution audit check: fail closed before invoking executionPort if configured sink rejects.
+    if (this.options.auditSink) {
+      const preAuditOk = await this.recordAudit({
+        tenantId: trustedContext.tenantId,
+        actorId: trustedContext.actorId,
+        action: "gateway.request.authorized",
+        resourceType: "capability_preflight",
+        resourceId: verifiedEnvelope.requestId,
+        outcome: "allowed",
+        correlationId: trustedContext.correlationId,
+        metadata: {
+          channel: trustedContext.channel,
+          intentId: frozenIntent.intentId,
+          workflowId: preflight.routing.workflowId,
+          capabilityCount: preflight.checkedCapabilities.length,
+          permissionCount: preflight.checkedPermissions.length,
+        },
+      });
+      if (!preAuditOk) {
+        return this.denyWithContext(
+          verifiedEnvelope.requestId,
+          trustedContext,
+          "internal_error",
+          "audit_recording_failed",
+          brand
+        );
+      }
+    }
 
+    // Stage 6: Allowed-path handoff under safe execution error containment.
+    let execution: GatewayExecutionOutput;
+    try {
+      execution = await this.options.executionPort.execute({
+        tenantContext: trustedContext,
+        envelope: verifiedEnvelope,
+        intent: frozenIntent,
+        preflight,
+      });
+      if (!execution || !isNonEmptyTrimmedString(execution.executionId, 256)) {
+        throw new Error("invalid_execution_output");
+      }
+    } catch {
+      await this.recordAudit({
+        tenantId: trustedContext.tenantId,
+        actorId: trustedContext.actorId,
+        action: "gateway.request.execute",
+        resourceType: "workflow_execution",
+        resourceId: verifiedEnvelope.requestId,
+        outcome: "failed",
+        reasonCode: "execution_failed",
+        correlationId: trustedContext.correlationId,
+        metadata: {
+          channel: trustedContext.channel,
+          intentId: frozenIntent.intentId,
+          workflowId: preflight.routing.workflowId,
+        },
+      });
+      return this.denyWithContext(
+        verifiedEnvelope.requestId,
+        trustedContext,
+        "internal_error",
+        "execution_failed",
+        brand
+      );
+    }
+
+    const executionId = execution.executionId.trim();
     const response: PlatformResult = Object.freeze({
       requestId: verifiedEnvelope.requestId,
       status: execution.status ?? "accepted",
@@ -1026,34 +1142,39 @@ export class RequestGateway<TRawEvent = unknown> {
         execution.message ??
         `${assistantPrefix}Your request has been accepted for execution.`,
       organizationName: orgName,
-      executionId: execution.executionId,
+      executionId,
       correlationId: trustedContext.correlationId,
     });
 
-    await this.recordAudit({
-      tenantId: trustedContext.tenantId,
-      actorId: trustedContext.actorId,
-      action: "gateway.request.accepted",
-      resourceType: "workflow_execution",
-      resourceId: execution.executionId,
-      outcome: "allowed",
-      correlationId: trustedContext.correlationId,
-      metadata: {
-        channel: trustedContext.channel,
-        intentId: frozenIntent.intentId,
-        capabilityCount: preflight.checkedCapabilities.length,
-        permissionCount: preflight.checkedPermissions.length,
-      },
-    });
+    // Post-execution audit failures do not discard a completed execution outcome or forge audit success.
+    const auditRecorded = this.options.auditSink
+      ? await this.recordAudit({
+          tenantId: trustedContext.tenantId,
+          actorId: trustedContext.actorId,
+          action: "gateway.request.accepted",
+          resourceType: "workflow_execution",
+          resourceId: executionId,
+          outcome: "succeeded",
+          correlationId: trustedContext.correlationId,
+          metadata: {
+            channel: trustedContext.channel,
+            intentId: frozenIntent.intentId,
+            workflowId: preflight.routing.workflowId,
+            capabilityCount: preflight.checkedCapabilities.length,
+            permissionCount: preflight.checkedPermissions.length,
+          },
+        })
+      : false;
 
     return {
       status: "accepted",
       httpStatus: 200,
       requestId: verifiedEnvelope.requestId,
       correlationId: trustedContext.correlationId,
-      executionId: execution.executionId,
+      executionId,
       tenantId: trustedContext.tenantId,
       channel: trustedContext.channel,
+      auditRecorded,
       intent: frozenIntent,
       preflight,
       response,
@@ -1108,6 +1229,10 @@ export class RequestGateway<TRawEvent = unknown> {
     };
   }
 
+  /**
+   * Contained, non-throwing audit helper: catches sink rejections without propagating
+   * internal exception messages or recursively emitting secondary audit failures.
+   */
   private async recordAudit(input: {
     readonly tenantId?: Identifier;
     readonly actorId?: Identifier;
@@ -1118,23 +1243,28 @@ export class RequestGateway<TRawEvent = unknown> {
     readonly reasonCode?: string;
     readonly correlationId: Identifier;
     readonly metadata: Readonly<Record<string, string | number | boolean>>;
-  }): Promise<void> {
+  }): Promise<boolean> {
     if (!this.options.auditSink) {
-      return;
+      return false;
     }
-    const event: AuditEvent = Object.freeze({
-      id: this.idGenerator(),
-      ...(input.tenantId ? { tenantId: input.tenantId } : {}),
-      ...(input.actorId ? { actorId: input.actorId } : {}),
-      action: input.action,
-      resourceType: input.resourceType,
-      ...(input.resourceId ? { resourceId: input.resourceId } : {}),
-      outcome: input.outcome,
-      ...(input.reasonCode ? { reasonCode: input.reasonCode } : {}),
-      correlationId: input.correlationId,
-      occurredAt: this.nowProvider(),
-      metadataAllowlist: Object.freeze({ ...input.metadata }),
-    });
-    await this.options.auditSink.record(event);
+    try {
+      const event: AuditEvent = Object.freeze({
+        id: this.idGenerator(),
+        ...(input.tenantId ? { tenantId: input.tenantId } : {}),
+        ...(input.actorId ? { actorId: input.actorId } : {}),
+        action: input.action,
+        resourceType: input.resourceType,
+        ...(input.resourceId ? { resourceId: input.resourceId } : {}),
+        outcome: input.outcome,
+        ...(input.reasonCode ? { reasonCode: input.reasonCode } : {}),
+        correlationId: input.correlationId,
+        occurredAt: this.nowProvider(),
+        metadataAllowlist: Object.freeze({ ...input.metadata }),
+      });
+      await this.options.auditSink.record(event);
+      return true;
+    } catch {
+      return false;
+    }
   }
 }

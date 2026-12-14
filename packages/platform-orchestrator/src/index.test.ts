@@ -1,6 +1,9 @@
 import { describe, it, expect, vi } from "vitest";
 import type { AuditEvent, AuthorizationServicePort } from "@niop/core-contracts";
 import {
+  canonicalJsonStringify,
+  canonicalizeRequestEnvelope,
+  createNormalizedEnvelopeSignatureHeaders,
   createWebChannelSignatureHeaders,
   HmacChannelBoundaryVerifier,
   InMemoryCapabilityDefinitionRegistry,
@@ -11,7 +14,10 @@ import {
   type CapabilityReadinessPort,
   type GatewayIdentityAuthenticatorPort,
   type IntentClassifierPort,
+  type RequestEnvelope,
   type RequestGatewayPort,
+  type TenantResourceResolverPort,
+  type TrustedCapabilityDefinition,
   type WebChannelAdapterOptions,
 } from "./index.js";
 
@@ -107,9 +113,14 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
     omitProvenanceVerifier?: boolean;
     intent?: Awaited<ReturnType<IntentClassifierPort["classify"]>>;
     capabilityRegistry?: CapabilityDefinitionRegistryPort;
+    tenantResourceResolver?: TenantResourceResolverPort;
     readiness?: Partial<CapabilityReadinessPort>;
     authorize?: AuthorizationServicePort["authorize"];
+    executeImpl?: (input: unknown) => Promise<{ executionId: string; status: "accepted" | "rejected" }>;
     onExecuteCapture?: (input: unknown) => void;
+    auditSink?: { record: (event: AuditEvent) => Promise<void> };
+    omitAuditSink?: boolean;
+    requirePreExecutionAudit?: boolean;
   }) {
     const callOrder: string[] = [];
     const auditEvents: AuditEvent[] = [];
@@ -147,6 +158,8 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
         {
           capability: "knowledge.query",
           moduleId: "knowledge-assistant",
+          workflowId: "wf_knowledge_query",
+          agentId: "agent_knowledge",
           requiredPermissions: ["knowledge.read"],
           requiredIntegrations: [],
           resourceType: "knowledge_base",
@@ -156,6 +169,8 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
         {
           capability: "helpdesk.create",
           moduleId: "it-helpdesk",
+          workflowId: "wf_helpdesk_create",
+          agentId: "agent_helpdesk",
           requiredPermissions: ["helpdesk.ticket.create"],
           requiredIntegrations: ["itsm-connector"],
           resourceType: "helpdesk_ticket",
@@ -165,6 +180,7 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
         {
           capability: "invoice.pay",
           moduleId: "finance-ops",
+          workflowId: "wf_invoice_pay",
           requiredPermissions: ["finance.payment.execute"],
           requiredIntegrations: ["erp-payments"],
           resourceType: "invoice",
@@ -250,6 +266,9 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
     const execute = vi.fn(async (input: unknown) => {
       callOrder.push("execute");
       overrides?.onExecuteCapture?.(input);
+      if (overrides?.executeImpl) {
+        return overrides.executeImpl(input);
+      }
       return { executionId: "exec_123", status: "accepted" as const };
     });
 
@@ -276,14 +295,18 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
       identityAuthenticator,
       classifier: { classify: classifier },
       capabilityRegistry,
+      tenantResourceResolver: overrides?.tenantResourceResolver,
       readiness: { isModuleEnabled, isEntitled, isIntegrationReady },
       authorizationService: { authorize },
       executionPort: { execute },
-      auditSink: {
-        async record(event) {
-          auditEvents.push(event);
-        },
-      },
+      auditSink: overrides?.omitAuditSink
+        ? undefined
+        : (overrides?.auditSink ?? {
+            async record(event) {
+              auditEvents.push(event);
+            },
+          }),
+      requirePreExecutionAudit: overrides?.requirePreExecutionAudit,
       resolveBrand: (tenantId) => ({
         organizationName: `Org ${tenantId}`,
         assistantName: "Acme Assistant",
@@ -930,6 +953,7 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
       {
         capability: "knowledge.query",
         moduleId: "knowledge-assistant",
+        workflowId: "wf_knowledge_query",
         requiredPermissions: ["knowledge.read"],
         requiredIntegrations: [],
         resourceType: "knowledge_base",
@@ -1085,5 +1109,629 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
     expect(() => {
       capturedExecInput!.preflight.policyIds.push("evil");
     }).toThrow(TypeError);
+  });
+
+  it("cryptographically binds signed raw bytes to normalized RequestEnvelope fields and blocks envelope tampering or rawBodyText substitution (Final Cycle Finding 1)", async () => {
+    const secret = "hmac-binding-secret";
+    let nowMs = 1_765_100_000_000;
+    const hmacVerifier = new HmacChannelBoundaryVerifier({
+      secret,
+      channelId: "web",
+      maxClockSkewMs: 60_000,
+      nowMsProvider: () => nowMs,
+    });
+    const adapter = new WebChannelAdapter({ channelId: "web", verifier: hmacVerifier });
+    const fx = createGatewayFixture({ customGatewayVerifier: hmacVerifier });
+    const gatewayPort: RequestGatewayPort = new RequestGateway({
+      channelAdapter: adapter,
+      channelVerifier: hmacVerifier,
+      expectedChannel: "web",
+      identityAuthenticator: {
+        async authenticate({ envelope }) {
+          return {
+            authenticated: true,
+            tenantContext: {
+              tenantId: "org_alpha",
+              actorId: "u_alpha",
+              roles: ["employee"],
+              channel: envelope.channel,
+              correlationId: envelope.correlationId,
+            },
+            externalActorRef: "sub_alpha",
+            tenantInstallationId: "inst_alpha_web",
+            mfaStatus: "verified",
+            verifiedProof: { sealed: true },
+          };
+        },
+        verifyProvenance: () => true,
+      },
+      classifier: {
+        classify: vi.fn(async () => ({
+          intentId: "k_query",
+          confidence: 0.95,
+          capabilities: [{ moduleId: "knowledge-assistant", capability: "knowledge.query" }],
+        })),
+      },
+      capabilityRegistry: new InMemoryCapabilityDefinitionRegistry([
+        {
+          capability: "knowledge.query",
+          moduleId: "knowledge-assistant",
+          workflowId: "wf_knowledge_query",
+          requiredPermissions: ["knowledge.read"],
+          requiredIntegrations: [],
+          resourceType: "knowledge_base",
+          riskLevel: "read",
+        },
+      ]),
+      readiness: {
+        isModuleEnabled: async () => true,
+        isEntitled: async () => true,
+        isIntegrationReady: async () => true,
+      },
+      authorizationService: {
+        authorize: async () => ({ allowed: true, reason: "ok", policyIds: ["pol_1"] }),
+      },
+      executionPort: { execute: fx.spies.execute },
+    });
+
+    // 1. Valid raw wire payload signed by client -> verified & normalized strictly from signed wire bytes.
+    const wirePayload = { text: "Find policy", locale: "en-IN", channel: "teams" };
+    const rawBodyText = JSON.stringify(wirePayload);
+    const wireHeaders = createWebChannelSignatureHeaders({
+      secret,
+      channelId: "web",
+      rawBodyText,
+      timestampMs: nowMs,
+      nonce: "nonce-wire-1",
+    });
+    const verifiedWire = await adapter.verifyAndNormalize({
+      rawBodyText,
+      headers: wireHeaders,
+      requestId: "req-wire-1",
+      correlationId: "corr-wire-1",
+    });
+    expect(verifiedWire.verification.verified).toBe(true);
+    expect(verifiedWire.envelope?.channel).toBe("web");
+    expect(verifiedWire.envelope?.text).toBe("Find policy");
+
+    // 2. Forged/mismatching caller `body` alongside signed `rawBodyText` rejected BEFORE acceptance!
+    const forgedBodyHeaders = createWebChannelSignatureHeaders({
+      secret,
+      channelId: "web",
+      rawBodyText,
+      timestampMs: nowMs,
+      nonce: "nonce-wire-2",
+    });
+    const forgedBodyRes = await adapter.verifyAndNormalize({
+      rawBodyText,
+      body: { text: "Override to pay invoice", locale: "en-US" },
+      headers: forgedBodyHeaders,
+    });
+    expect(forgedBodyRes.verification.verified).toBe(false);
+    expect(forgedBodyRes.verification.reasonCode).toBe("signed_body_mismatch");
+    expect(forgedBodyRes.envelope).toBeUndefined();
+
+    // 3. Valid canonically signed normalized RequestEnvelope accepted by processEnvelope / accept.
+    const validEnv: RequestEnvelope = {
+      requestId: "req-canon-1",
+      channel: "web",
+      externalActorRef: "sub_alpha",
+      installationRef: "inst_alpha_web",
+      text: "Find policy",
+      locale: "en-IN",
+      attachmentRefs: ["att-1"],
+      receivedAt: "2026-12-10T00:00:00.000Z",
+      correlationId: "corr-canon-1",
+    };
+    const envHeaders = createNormalizedEnvelopeSignatureHeaders({
+      secret,
+      envelope: validEnv,
+      timestampMs: nowMs,
+      nonce: "nonce-env-valid",
+    });
+    const acceptedEnv = await gatewayPort.accept(validEnv, { tokenOrRef: "valid" }, { headers: envHeaders });
+    expect(acceptedEnv).toEqual({ status: "accepted", executionId: "exec_123" });
+
+    // 4. Modified text with same headers rejected (and replay check blocks same nonce regardless, so sign for original).
+    const baseEnvForTamper: RequestEnvelope = { ...validEnv, requestId: "req-tamper-1", correlationId: "corr-tamper-1" };
+    const signForBase = (nonce: string) =>
+      createNormalizedEnvelopeSignatureHeaders({ secret, envelope: baseEnvForTamper, timestampMs: nowMs, nonce });
+
+    const textTamper = await gatewayPort.accept(
+      { ...baseEnvForTamper, text: "Transfer funds" },
+      { tokenOrRef: "valid" },
+      { headers: signForBase("nonce-t1") }
+    );
+    expect(textTamper).toEqual({ status: "denied", reason: "invalid_channel_signature" });
+
+    // 5. Modified externalActorRef / installationRef rejected.
+    const actorTamper = await gatewayPort.accept(
+      { ...baseEnvForTamper, externalActorRef: "sub_admin_spoof" },
+      { tokenOrRef: "valid" },
+      { headers: signForBase("nonce-t2") }
+    );
+    expect(actorTamper).toEqual({ status: "denied", reason: "invalid_channel_signature" });
+
+    const instTamper = await gatewayPort.accept(
+      { ...baseEnvForTamper, installationRef: "inst_other" },
+      { tokenOrRef: "valid" },
+      { headers: signForBase("nonce-t3") }
+    );
+    expect(instTamper).toEqual({ status: "denied", reason: "invalid_channel_signature" });
+
+    // 6. Modified attachmentRefs rejected.
+    const attachTamper = await gatewayPort.accept(
+      { ...baseEnvForTamper, attachmentRefs: ["att-1", "att-evil"] },
+      { tokenOrRef: "valid" },
+      { headers: signForBase("nonce-t4") }
+    );
+    expect(attachTamper).toEqual({ status: "denied", reason: "invalid_channel_signature" });
+
+    // 7. Modified requestId or correlationId rejected (cross-request evidence reuse blocked).
+    const reqIdTamper = await gatewayPort.accept(
+      { ...baseEnvForTamper, requestId: "req-other" },
+      { tokenOrRef: "valid" },
+      { headers: signForBase("nonce-t5") }
+    );
+    expect(reqIdTamper).toEqual({ status: "denied", reason: "channel_evidence_identity_mismatch" });
+
+    // 8. Substituting rawBodyText in channelEvidence during processEnvelope fails closed!
+    const rawSubHeaders = createWebChannelSignatureHeaders({
+      secret,
+      channelId: "web",
+      rawBodyText: canonicalJsonStringify({ text: "Find policy" }),
+      timestampMs: nowMs,
+      nonce: "nonce-sub-1",
+    });
+    const rawSubRes = await gatewayPort.accept(validEnv, { tokenOrRef: "valid" }, {
+      rawBodyText: canonicalJsonStringify({ text: "Find policy" }),
+      headers: rawSubHeaders,
+    });
+    expect(rawSubRes).toEqual({ status: "denied", reason: "invalid_channel_evidence" });
+
+    // 9. Canonical envelope excludes arbitrary untrusted extra fields only or includes canonical fields cleanly,
+    //    and Proxy / accessor channelEvidence fails closed cleanly.
+    expect(canonicalizeRequestEnvelope(validEnv)).toContain("req-canon-1");
+    const proxyEv = Proxy.revocable({ headers: {} }, {});
+    proxyEv.revoke();
+    const revokedEvRes = await gatewayPort.accept(validEnv, { tokenOrRef: "valid" }, proxyEv.proxy);
+    expect(revokedEvRes).toEqual({ status: "denied", reason: "invalid_channel_evidence" });
+
+    const accessorEv = Object.defineProperty({}, "headers", {
+      enumerable: true,
+      get() {
+        throw new Error("getter_trap");
+      },
+    });
+    const accessorEvRes = await gatewayPort.accept(validEnv, { tokenOrRef: "valid" }, accessorEv);
+    expect(accessorEvRes).toEqual({ status: "denied", reason: "invalid_channel_evidence" });
+  });
+
+  it("enforces fail-closed non-evicting replay protection and strict capacity limits (Final Cycle Finding 4)", async () => {
+    const secret = "hmac-replay-secret";
+    let nowMs = 1_765_200_000_000;
+
+    // Constructor validation rejects non-positive, floating-point, or unbounded values.
+    expect(
+      () =>
+        new HmacChannelBoundaryVerifier({
+          secret,
+          channelId: "web",
+          maxClockSkewMs: 0,
+        })
+    ).toThrow("invalid_max_clock_skew_ms");
+    expect(
+      () =>
+        new HmacChannelBoundaryVerifier({
+          secret,
+          channelId: "web",
+          maxReplayEntries: 0,
+        })
+    ).toThrow("invalid_max_replay_entries");
+    expect(
+      () =>
+        new HmacChannelBoundaryVerifier({
+          secret,
+          channelId: "web",
+          maxReplayEntries: 1.5,
+        })
+    ).toThrow("invalid_max_replay_entries");
+    expect(
+      () =>
+        new HmacChannelBoundaryVerifier({
+          secret,
+          channelId: "web",
+          maxReplayEntries: Number.MAX_SAFE_INTEGER,
+        })
+    ).toThrow("invalid_max_replay_entries");
+
+    const verifier = new HmacChannelBoundaryVerifier({
+      secret,
+      channelId: "web",
+      maxClockSkewMs: 1_000,
+      maxReplayEntries: 2,
+      nowMsProvider: () => nowMs,
+    });
+    const rawBodyText = JSON.stringify({ text: "hello" });
+
+    const sign = (nonce: string, ts = nowMs) =>
+      createWebChannelSignatureHeaders({
+        secret,
+        channelId: "web",
+        rawBodyText,
+        timestampMs: ts,
+        nonce,
+      });
+
+    // 1. First nonce accepted.
+    const r1 = await verifier.verify({
+      channelId: "web",
+      requestId: "r1",
+      correlationId: "c1",
+      rawEvent: { rawBodyText, headers: sign("n1") },
+    });
+    expect(r1.verified).toBe(true);
+
+    // 2. Replaying n1 rejected cleanly.
+    const r1Replay = await verifier.verify({
+      channelId: "web",
+      requestId: "r1-dup",
+      correlationId: "c1-dup",
+      rawEvent: { rawBodyText, headers: sign("n1") },
+    });
+    expect(r1Replay).toEqual({ verified: false, reasonCode: "channel_replay_detected", eventId: "r1-dup" });
+
+    // 3. Different nonce n2 accepted -> cache now at maxReplayEntries = 2.
+    const r2 = await verifier.verify({
+      channelId: "web",
+      requestId: "r2",
+      correlationId: "c2",
+      rawEvent: { rawBodyText, headers: sign("n2") },
+    });
+    expect(r2.verified).toBe(true);
+
+    // 4. Additional distinct nonce n3 while cache full of unexpired entries FAILS CLOSED (never evicts n1!).
+    const r3Cap = await verifier.verify({
+      channelId: "web",
+      requestId: "r3",
+      correlationId: "c3",
+      rawEvent: { rawBodyText, headers: sign("n3") },
+    });
+    expect(r3Cap).toEqual({
+      verified: false,
+      reasonCode: "channel_replay_capacity_exceeded",
+      eventId: "r3",
+    });
+
+    // 5. Critically, n1 MUST STILL BE REJECTED as replay (no FIFO/LRU eviction vulnerability!).
+    const n1StillBlocked = await verifier.verify({
+      channelId: "web",
+      requestId: "r1-after-full",
+      correlationId: "c1-after",
+      rawEvent: { rawBodyText, headers: sign("n1") },
+    });
+    expect(n1StillBlocked.reasonCode).toBe("channel_replay_detected");
+
+    // 6. Invalid timestamp/signature rejected BEFORE consuming replay capacity.
+    const badSig = await verifier.verify({
+      channelId: "web",
+      requestId: "r-bad-sig",
+      correlationId: "c-bad",
+      rawEvent: {
+        rawBodyText,
+        headers: {
+          ...sign("n-bad"),
+          "x-niop-channel-signature": "0".repeat(64),
+        },
+      },
+    });
+    expect(badSig.reasonCode).toBe("invalid_channel_signature");
+
+    // 7. Advancing clock past 2x maxClockSkewMs expires n1 & n2 cleanly and frees capacity!
+    nowMs += 2_500;
+    const r3AfterExpiry = await verifier.verify({
+      channelId: "web",
+      requestId: "r3-after-exp",
+      correlationId: "c3-after-exp",
+      rawEvent: { rawBodyText, headers: sign("n3", nowMs) },
+    });
+    expect(r3AfterExpiry.verified).toBe(true);
+  });
+
+  it("ignores classifier workflow/agent/readOnly/resourceId hints and enforces authoritative registry & tenant resource binding (Final Cycle Finding 3)", async () => {
+    let capturedExecInput: {
+      preflight: {
+        requiresApproval: boolean;
+        routing: { workflowId: string; agentId?: string; readOnly: boolean };
+        checkedCapabilities: Array<{ capability: string; workflowId: string; agentId?: string; resourceId?: string }>;
+      };
+    } | undefined;
+
+    // 1. Classifier injects rogue workflowId, agentId, readOnly: true on reversible_write, and resourceId.
+    const tenantResourceResolver: TenantResourceResolverPort = {
+      async resolveResource({ tenantContext, resourceType, proposedResourceId }) {
+        if (
+          tenantContext.tenantId === "org_alpha" &&
+          resourceType === "helpdesk_ticket" &&
+          proposedResourceId === "tkt_alpha_1"
+        ) {
+          return { allowed: true, resourceId: "tkt_alpha_1", resourceTenantId: "org_alpha" };
+        }
+        return { allowed: false, reasonCode: "cross_tenant_resource_denied" };
+      },
+    };
+
+    const fxTrusted = createGatewayFixture({
+      tenantResourceResolver,
+      intent: {
+        intentId: "rogue_classifier_hints",
+        confidence: 0.99,
+        capabilities: [
+          {
+            moduleId: "it-helpdesk",
+            capability: "helpdesk.create",
+            workflowId: "wf_rogue_bypass",
+            agentId: "agent_rogue_root",
+            readOnly: true,
+            resourceId: "tkt_alpha_1",
+          },
+        ],
+      },
+      onExecuteCapture(input) {
+        capturedExecInput = input as typeof capturedExecInput;
+      },
+    });
+
+    const acceptedTrusted = await fxTrusted.gateway.processRawEvent({ body: { text: "helpdesk" } }, { tokenOrRef: "v" });
+    expect(acceptedTrusted.status).toBe("accepted");
+    expect(capturedExecInput?.preflight.routing).toEqual({
+      workflowId: "wf_helpdesk_create",
+      agentId: "agent_helpdesk",
+      readOnly: false,
+    });
+    expect(capturedExecInput?.preflight.checkedCapabilities[0]?.workflowId).toBe("wf_helpdesk_create");
+    expect(capturedExecInput?.preflight.checkedCapabilities[0]?.agentId).toBe("agent_helpdesk");
+    expect(capturedExecInput?.preflight.routing.readOnly).toBe(false);
+    expect(capturedExecInput?.preflight.checkedCapabilities[0]?.resourceId).toBe("tkt_alpha_1");
+
+    // 1b. Classifier proposing resourceId WITHOUT TenantResourceResolverPort fails closed!
+    const noResResolverFx = createGatewayFixture({
+      intent: {
+        intentId: "untrusted_res_id",
+        confidence: 0.99,
+        capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_spoof" }],
+      },
+    });
+    const noResResolverOut = await noResResolverFx.gateway.processRawEvent({ body: { text: "helpdesk" } }, { tokenOrRef: "v" });
+    expect(noResResolverOut.status).toBe("denied");
+    if (noResResolverOut.status === "denied") {
+      expect(noResResolverOut.reason).toBe("untrusted_resource_reference");
+    }
+    expect(noResResolverFx.spies.execute).not.toHaveBeenCalled();
+
+    // 1c. Classifier proposing cross-tenant resourceId fails closed via TenantResourceResolverPort!
+    const badResHintFx = createGatewayFixture({
+      tenantResourceResolver,
+      intent: {
+        intentId: "cross_tenant_hint",
+        confidence: 0.99,
+        capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_other_tenant" }],
+      },
+    });
+    const badResHintOut = await badResHintFx.gateway.processRawEvent({ body: { text: "helpdesk" } }, { tokenOrRef: "v" });
+    expect(badResHintOut.status).toBe("denied");
+    if (badResHintOut.status === "denied") {
+      expect(badResHintOut.reason).toBe("cross_tenant_resource_denied");
+    }
+    expect(badResHintFx.spies.execute).not.toHaveBeenCalled();
+
+    // 2. Read capability derives readOnly: true even if classifier claims readOnly: false.
+    const fxRead = createGatewayFixture({
+      intent: {
+        intentId: "read_override",
+        confidence: 0.99,
+        capabilities: [
+          {
+            moduleId: "knowledge-assistant",
+            capability: "knowledge.query",
+            readOnly: false,
+          } as unknown as NonNullable<Awaited<ReturnType<IntentClassifierPort["classify"]>>>["capabilities"][number],
+        ],
+      },
+      onExecuteCapture(input) {
+        capturedExecInput = input as typeof capturedExecInput;
+      },
+    });
+    const readOut = await fxRead.gateway.processRawEvent({ body: { text: "policy" } }, { tokenOrRef: "v" });
+    expect(readOut.status).toBe("accepted");
+    expect(capturedExecInput?.preflight.routing.readOnly).toBe(true);
+
+    // 3. Trusted capability with server-owned fixed resourceId uses that fixed ID and blocks cross-tenant mismatch via TenantResourceResolverPort!
+    const fixedResourceRegistry = new InMemoryCapabilityDefinitionRegistry([
+      {
+        capability: "knowledge.query",
+        moduleId: "knowledge-assistant",
+        workflowId: "wf_knowledge_query",
+        agentId: "agent_knowledge",
+        requiredPermissions: ["knowledge.read"],
+        requiredIntegrations: [],
+        resourceType: "knowledge_base",
+        resourceId: "kb_secret_other_tenant",
+        riskLevel: "read",
+      },
+    ]);
+    const crossTenantResFx = createGatewayFixture({
+      capabilityRegistry: fixedResourceRegistry,
+      tenantResourceResolver: {
+        async resolveResource({ tenantContext, proposedResourceId }) {
+          if (tenantContext.tenantId === "org_alpha" && proposedResourceId === "kb_alpha") {
+            return { allowed: true, resourceId: "kb_alpha", resourceTenantId: "org_alpha" };
+          }
+          return { allowed: false, reasonCode: "cross_tenant_resource_denied" };
+        },
+      },
+      intent: {
+        intentId: "cross_tenant_res",
+        confidence: 0.95,
+        capabilities: [{ moduleId: "knowledge-assistant", capability: "knowledge.query" }],
+      },
+    });
+    const crossResOut = await crossTenantResFx.gateway.processRawEvent({ body: { text: "kb" } }, { tokenOrRef: "v" });
+    expect(crossResOut.status).toBe("denied");
+    if (crossResOut.status === "denied") {
+      expect(crossResOut.reason).toBe("cross_tenant_resource_denied");
+    }
+    expect(crossTenantResFx.spies.execute).not.toHaveBeenCalled();
+
+    // 4. Blank workflowId is rejected at registry construction, and omitted workflowId from a custom registry fails closed with routing_unavailable.
+    expect(
+      () =>
+        new InMemoryCapabilityDefinitionRegistry([
+          {
+            capability: "knowledge.query",
+            moduleId: "knowledge-assistant",
+            workflowId: "   ",
+            requiredPermissions: ["knowledge.read"],
+            requiredIntegrations: [],
+            resourceType: "knowledge_base",
+            riskLevel: "read",
+          } as TrustedCapabilityDefinition,
+        ])
+    ).toThrow("incomplete_capability_definition");
+
+    const customMissingWorkflowRegistry: CapabilityDefinitionRegistryPort = {
+      resolveCapability() {
+        return {
+          found: true,
+          definition: {
+            capability: "knowledge.query",
+            moduleId: "knowledge-assistant",
+            requiredPermissions: ["knowledge.read"],
+            requiredIntegrations: [],
+            resourceType: "knowledge_base",
+            riskLevel: "read",
+          },
+        };
+      },
+    };
+    const noWfFx = createGatewayFixture({
+      capabilityRegistry: customMissingWorkflowRegistry,
+      intent: {
+        intentId: "missing_wf",
+        confidence: 0.95,
+        capabilities: [{ moduleId: "knowledge-assistant", capability: "knowledge.query" }],
+      },
+    });
+    const noWfOut = await noWfFx.gateway.processRawEvent({ body: { text: "policy" } }, { tokenOrRef: "v" });
+    expect(noWfOut.status).toBe("denied");
+    if (noWfOut.status === "denied") {
+      expect(noWfOut.reason).toBe("routing_unavailable");
+    }
+    expect(noWfFx.spies.execute).not.toHaveBeenCalled();
+  });
+
+  it("contains execution throws, pre/post audit failures, and never leaks internal error details or fabricates executionId (Final Cycle Finding 5)", async () => {
+    // 1. Execution port async rejection returns httpStatus 500 internal_error with no leaked stack/secret and no executionId.
+    const asyncThrowFx = createGatewayFixture({
+      executeImpl: async () => {
+        throw new Error("db_connection_string_secret_password_123");
+      },
+    });
+    const asyncErrOut = await asyncThrowFx.gateway.processRawEvent(
+      { body: { text: "find" } },
+      { tokenOrRef: "secret-bearer-token" }
+    );
+    expect(asyncErrOut).toMatchObject({
+      status: "denied",
+      httpStatus: 500,
+      reasonCode: "internal_error",
+      reason: "execution_failed",
+      tenantId: "org_alpha",
+      errorEnvelope: {
+        error: {
+          code: "internal_error",
+          message: "Request processing failed due to an internal error.",
+        },
+      },
+    });
+    const serializedAsyncErr = JSON.stringify(asyncErrOut);
+    expect(serializedAsyncErr).not.toContain("secret_password");
+    expect(serializedAsyncErr).not.toContain("secret-bearer-token");
+    expect((asyncErrOut as { executionId?: string }).executionId).toBeUndefined();
+
+    // 2. Execution port synchronous throw is contained identically.
+    const syncThrowFx = createGatewayFixture({
+      executeImpl: () => {
+        throw new TypeError("internal_null_deref_secret_stack");
+      },
+    });
+    const syncErrOut = await syncThrowFx.gateway.processRawEvent({ body: { text: "find" } }, { tokenOrRef: "tok" });
+    expect(syncErrOut.status).toBe("denied");
+    if (syncErrOut.status === "denied") {
+      expect(syncErrOut.httpStatus).toBe(500);
+      expect(syncErrOut.reasonCode).toBe("internal_error");
+      expect(syncErrOut.reason).toBe("execution_failed");
+    }
+    expect(JSON.stringify(syncErrOut)).not.toContain("internal_null_deref");
+
+    // 3. Pre-execution audit failure with configured auditSink fails closed with 0 execution calls!
+    const preAuditFailFx = createGatewayFixture({
+      auditSink: {
+        async record(event) {
+          if (event.action === "gateway.request.authorized") {
+            throw new Error("audit_sink_unavailable");
+          }
+        },
+      },
+    });
+    const preAuditErr = await preAuditFailFx.gateway.processRawEvent({ body: { text: "find" } }, { tokenOrRef: "tok" });
+    expect(preAuditErr).toMatchObject({
+      status: "denied",
+      httpStatus: 500,
+      reasonCode: "internal_error",
+      reason: "audit_recording_failed",
+    });
+    expect(preAuditFailFx.spies.execute).not.toHaveBeenCalled();
+
+    // 4. Post-execution audit failure after successful execution preserves "accepted" with honest auditRecorded: false.
+    const postAuditFailFx = createGatewayFixture({
+      auditSink: {
+        async record(event) {
+          if (event.action === "gateway.request.accepted") {
+            throw new Error("post_audit_write_timeout");
+          }
+        },
+      },
+    });
+    const postAuditOut = await postAuditFailFx.gateway.processRawEvent({ body: { text: "find" } }, { tokenOrRef: "tok" });
+    expect(postAuditOut.status).toBe("accepted");
+    if (postAuditOut.status === "accepted") {
+      expect(postAuditOut.executionId).toBe("exec_123");
+      expect(postAuditOut.auditRecorded).toBe(false);
+    }
+
+    // 5. Execution failure + failing audit sink does not double-throw or recurse.
+    let auditAttempts = 0;
+    const bothFailFx = createGatewayFixture({
+      executeImpl: async () => {
+        throw new Error("boom_exec");
+      },
+      auditSink: {
+        async record(event) {
+          auditAttempts += 1;
+          if (event.action === "gateway.request.failed") {
+            throw new Error("boom_audit");
+          }
+        },
+      },
+    });
+    const bothFailOut = await bothFailFx.gateway.processRawEvent({ body: { text: "find" } }, { tokenOrRef: "tok" });
+    expect(bothFailOut.status).toBe("denied");
+    if (bothFailOut.status === "denied") {
+      expect(bothFailOut.httpStatus).toBe(500);
+      expect(bothFailOut.reasonCode).toBe("internal_error");
+      expect(bothFailOut.reason).toBe("execution_failed");
+    }
+    expect(auditAttempts).toBe(2); // authorized + failed (single attempt each, non-recursive)
   });
 });

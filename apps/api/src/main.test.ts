@@ -310,6 +310,10 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
       externalIdentityResolver: externalResolver,
       tenantContextResolver: tenantResolver,
       channelInstallationBinding: strictChannelBinding,
+      activeModulesByTenant: new Map([
+        ["org_a", new Set(["knowledge-assistant"])],
+        ["org_b", new Set(["knowledge-assistant"])],
+      ]),
       entitledTenants: new Set(["org_a", "org_b"]),
       grants: new Map([
         ["org_a:u_multi", new Set(["knowledge.read"])],
@@ -363,6 +367,10 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
       externalIdentityResolver: externalResolver,
       tenantContextResolver: tenantResolver,
       channelInstallationBinding: authorizedBinding,
+      activeModulesByTenant: new Map([
+        ["org_a", new Set(["knowledge-assistant"])],
+        ["org_b", new Set(["knowledge-assistant"])],
+      ]),
       entitledTenants: new Set(["org_a", "org_b"]),
       grants: new Map([
         ["org_a:u_multi", new Set(["knowledge.read"])],
@@ -561,6 +569,7 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
       externalIdentityResolver: externalResolver,
       tenantContextResolver: tenantResolver,
       channelInstallationBinding: channelBinding,
+      activeModulesByTenant: new Map([["org_acme", new Set(["knowledge-assistant"])]]),
       entitledTenants: new Set(["org_acme"]),
       grants: new Map([["org_acme:u_prod_1", new Set(["knowledge.read"])]]),
     });
@@ -663,6 +672,10 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
       externalIdentityResolver: externalResolver,
       tenantContextResolver: tenantResolver,
       channelInstallationBinding: channelBinding,
+      activeModulesByTenant: new Map([
+        ["org_a", new Set(["knowledge-assistant"])],
+        ["org_b", new Set(["knowledge-assistant"])],
+      ]),
       entitledTenants: new Set(["org_a", "org_b"]),
       grants: new Map([
         ["org_a:u_multi", new Set(["knowledge.read"])],
@@ -740,6 +753,7 @@ describe("M1-02 API identity, authentication, and tenant-context security bounda
       channelInstallationBinding: new InMemoryChannelInstallationBinding({
         defaultInstallationByChannel: { web: "inst_custom" },
       }),
+      activeModulesByTenant: new Map([["org_injected", new Set(["knowledge-assistant"])]]),
       entitledTenants: new Set(["org_injected"]),
       grants: new Map([["org_injected:u_custom", new Set(["knowledge.read"])]]),
     });
@@ -1128,6 +1142,9 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       nodeEnv: "development",
       authMode: "development",
       channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      activeModulesByTenant: new Map([
+        ["org_demo", new Set(["knowledge-assistant", "it-helpdesk"])],
+      ]),
       entitledTenants: new Set(["org_demo"]),
       grants: new Map([
         ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
@@ -1161,6 +1178,9 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       nodeEnv: "development",
       authMode: "development",
       channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      activeModulesByTenant: new Map([
+        ["org_demo", new Set(["knowledge-assistant", "it-helpdesk"])],
+      ]),
       entitledTenants: new Set(["org_demo"]),
       grants: new Map([
         ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
@@ -1197,6 +1217,9 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       nodeEnv: "development",
       authMode: "development",
       channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      activeModulesByTenant: new Map([
+        ["org_demo", new Set(["knowledge-assistant", "it-helpdesk"])],
+      ]),
       grants: new Map([
         ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
       ]),
@@ -1229,6 +1252,9 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       nodeEnv: "development",
       authMode: "development",
       channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      activeModulesByTenant: new Map([
+        ["org_demo", new Set(["knowledge-assistant", "it-helpdesk"])],
+      ]),
       entitledTenants: new Set(["org_demo"]),
       grants: new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]),
       integrationReadiness: { isIntegrationReady: () => true },
@@ -1252,6 +1278,9 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       nodeEnv: "development",
       authMode: "development",
       channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      activeModulesByTenant: new Map([
+        ["org_demo", new Set(["knowledge-assistant", "it-helpdesk"])],
+      ]),
       entitledTenants: new Set(["org_demo"]),
       grants: new Map([
         ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
@@ -1360,6 +1389,7 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       channelInstallationBinding: new InMemoryChannelInstallationBinding({
         defaultInstallationByChannel: { web: "inst_prod" },
       }),
+      activeModulesByTenant: new Map([["org_demo", new Set(["knowledge-assistant"])]]),
       authorizationService: customAuthzAllowsAll,
     });
     const noEntProdRes = await invokeApi(noEntProdApi.app, {
@@ -1491,6 +1521,8 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       {
         capability: "knowledge.query",
         moduleId: "knowledge-assistant",
+        workflowId: "knowledge-readonly",
+        agentId: "knowledge-agent",
         requiredPermissions: ["knowledge.read"],
         requiredIntegrations: [],
         resourceType: "knowledge_base",
@@ -1500,6 +1532,7 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
       {
         capability: "knowledge.admin.export",
         moduleId: "knowledge-assistant",
+        workflowId: "knowledge-admin-export",
         requiredPermissions: ["knowledge.read"],
         requiredIntegrations: [],
         resourceType: "knowledge_base",
@@ -1708,5 +1741,459 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
     expect((res.body.error as { code: string }).code).toBe("tenant_context_missing");
     expect(classifierSpy).not.toHaveBeenCalled();
     expect(onExecution).not.toHaveBeenCalled();
+  });
+
+  it("enforces fail-closed tenant-scoped module activation and removes hardcoded integration shortcuts (Final Cycle Finding 2)", async () => {
+    const onExecution = vi.fn(async () => {});
+    const onGatewayExecute = vi.fn(async () => ({
+      executionId: "exec_should_not_run",
+      status: "accepted" as const,
+    }));
+
+    // 1. Production org_demo WITHOUT moduleLifecycleService or activeModulesByTenant FAILS CLOSED!
+    const prodDemoPrincipal: Principal = {
+      actorId: "user_demo",
+      subject: "sub_demo_prod",
+      provider: "oidc-neutral",
+      status: "active",
+      mfaStatus: "verified",
+    };
+    const prodDemoNoLifecycleApp = createNiopApiApp({
+      nodeEnv: "production",
+      authMode: "oidc",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      identityProvider: makeNeutralOidcProvider(prodDemoPrincipal),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext_prod_demo",
+          provider: "oidc-neutral",
+          providerSubject: "sub_demo_prod",
+          actorId: "user_demo",
+          tenantInstallationId: "inst_prod_demo",
+          verifiedAt: "2026-12-10T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: new TrustedTenantContextResolver({
+        installations: [{ installationRef: "inst_prod_demo", tenantId: "org_demo", status: "active" }],
+        memberships: [{ tenantId: "org_demo", userId: "user_demo", status: "active", joinedAt: "2026-12-01T00:00:00Z" }],
+        serverAssignedRoles: ["employee"],
+      }),
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst_prod_demo" },
+      }),
+      entitledTenants: new Set(["org_demo"]),
+      grants: new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]),
+      onExecution,
+      onGatewayExecute,
+    });
+    const prodDemoDenied = await invokeApi(prodDemoNoLifecycleApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer oidc-valid-jwt",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(prodDemoDenied.status).toBe(403);
+    expect(prodDemoDenied.body.reasonCode).toBe("module_suspended");
+    expect(onExecution).not.toHaveBeenCalled();
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+
+    // 2. Development org_demo requesting non-demo module (it-helpdesk) WITHOUT explicit activation FAILS CLOSED!
+    const devNonDemoModuleApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      entitledTenants: new Set(["org_demo"]),
+      grants: new Map([
+        ["org_demo:user_demo", new Set(["knowledge.read", "helpdesk.ticket.create"])],
+      ]),
+      integrationReadiness: { isIntegrationReady: () => true },
+      onExecution,
+      onGatewayExecute,
+    });
+    const devNonDemoDenied = await invokeApi(devNonDemoModuleApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find travel policy and helpdesk ticket please" },
+    });
+    expect(devNonDemoDenied.status).toBe(403);
+    expect(devNonDemoDenied.body.reasonCode).toBe("module_suspended");
+    expect(onExecution).not.toHaveBeenCalled();
+    expect(onGatewayExecute).not.toHaveBeenCalled();
+
+    // 3. Explicit activeModulesByTenant isolates tenant_a (active) from tenant_b (inactive) in production.
+    const multiTenantPrincipal: Principal = {
+      actorId: "u_shared",
+      subject: "sub_shared",
+      provider: "oidc-neutral",
+      status: "active",
+      mfaStatus: "verified",
+    };
+    const multiApp = createNiopApiApp({
+      nodeEnv: "production",
+      authMode: "oidc",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      identityProvider: makeNeutralOidcProvider(multiTenantPrincipal),
+      externalIdentityResolver: new InMemoryExternalIdentityResolver([
+        {
+          id: "ext_ta",
+          provider: "oidc-neutral",
+          providerSubject: "sub_shared",
+          actorId: "u_shared",
+          tenantInstallationId: "inst_a",
+          verifiedAt: "2026-12-10T00:00:00Z",
+          status: "active",
+        },
+        {
+          id: "ext_tb",
+          provider: "oidc-neutral",
+          providerSubject: "sub_shared",
+          actorId: "u_shared",
+          tenantInstallationId: "inst_b",
+          verifiedAt: "2026-12-10T00:00:00Z",
+          status: "active",
+        },
+      ]),
+      tenantContextResolver: new TrustedTenantContextResolver({
+        installations: [
+          { installationRef: "inst_a", tenantId: "tenant_a", status: "active" },
+          { installationRef: "inst_b", tenantId: "tenant_b", status: "active" },
+        ],
+        memberships: [
+          { tenantId: "tenant_a", userId: "u_shared", status: "active", joinedAt: "2026-12-01T00:00:00Z" },
+          { tenantId: "tenant_b", userId: "u_shared", status: "active", joinedAt: "2026-12-01T00:00:00Z" },
+        ],
+        serverAssignedRoles: ["employee"],
+      }),
+      channelInstallationBinding: new InMemoryChannelInstallationBinding({
+        defaultInstallationByChannel: { web: "inst_a" },
+        authorizedSelectionsByActor: { u_shared: ["inst_b"] },
+      }),
+      activeModulesByTenant: new Map([["tenant_a", new Set(["knowledge-assistant"])]]),
+      entitledTenants: new Set(["tenant_a", "tenant_b"]),
+      grants: new Map([
+        ["tenant_a:u_shared", new Set(["knowledge.read"])],
+        ["tenant_b:u_shared", new Set(["knowledge.read"])],
+      ]),
+      onExecution,
+    });
+
+    const tenantAOk = await invokeApi(multiApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer oidc-valid-jwt",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(tenantAOk.status).toBe(200);
+    expect(onExecution).toHaveBeenCalledTimes(1);
+
+    const tenantBDenied = await invokeApi(multiApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer oidc-valid-jwt",
+        "x-niop-installation": "inst_b",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(tenantBDenied.status).toBe(403);
+    expect(tenantBDenied.body.reasonCode).toBe("module_suspended");
+    expect(onExecution).toHaveBeenCalledTimes(1);
+
+    // 4. Registered & entitled capability requiring an integration has NO hardcoded shortcut for knowledge.query when integrationReadiness denies or throws!
+    const customCapWithIntegration = new InMemoryCapabilityDefinitionRegistry([
+      {
+        capability: "knowledge.query",
+        moduleId: "knowledge-assistant",
+        workflowId: "knowledge-readonly",
+        agentId: "knowledge-agent",
+        requiredPermissions: ["knowledge.read"],
+        requiredIntegrations: ["kb-sync-connector"],
+        resourceType: "knowledge_base",
+        riskLevel: "read",
+      },
+    ]);
+
+    const noIntegrationProviderApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      capabilityRegistry: customCapWithIntegration,
+      entitledTenants: new Set(["org_demo"]),
+      onExecution,
+    });
+    const noIntRes = await invokeApi(noIntegrationProviderApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(noIntRes.status).toBe(403);
+    expect(noIntRes.body.reasonCode).toBe("dependency_unavailable");
+    expect(onExecution).toHaveBeenCalledTimes(1);
+
+    const throwingIntegrationApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      capabilityRegistry: customCapWithIntegration,
+      entitledTenants: new Set(["org_demo"]),
+      integrationReadiness: {
+        isIntegrationReady() {
+          throw new Error("integration_probe_crashed");
+        },
+      },
+      onExecution,
+    });
+    const throwIntRes = await invokeApi(throwingIntegrationApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(throwIntRes.status).toBe(403);
+    expect(throwIntRes.body.reasonCode).toBe("dependency_unavailable");
+    expect(onExecution).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces raw-byte HMAC binding, authoritative API routing, and safe error/audit containment (Final Cycle Findings 1, 3, 5)", async () => {
+    let capturedGatewayExec: {
+      preflight?: {
+        routing?: { workflowId: string; agentId?: string; readOnly: boolean };
+      };
+    } | undefined;
+
+    // 1. Rogue classifier hints cannot alter workflowId/agentId/readOnly at API boundary.
+    const routingApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      intentClassifier: {
+        async classify() {
+          return {
+            intentId: "spoofed_routing",
+            confidence: 0.99,
+            capabilities: [
+              {
+                moduleId: "knowledge-assistant",
+                capability: "knowledge.query",
+                workflowId: "wf_evil_hijack",
+                agentId: "agent_evil_root",
+                readOnly: false,
+                resourceIdHint: "kb_other_tenant",
+              } as unknown as { moduleId: string; capability: string },
+            ],
+          };
+        },
+      },
+      onGatewayExecute: async (input) => {
+        capturedGatewayExec = input as typeof capturedGatewayExec;
+        return { executionId: "exec_routing_1", status: "accepted" };
+      },
+    });
+
+    const routeRes = await invokeApi(routingApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(routeRes.status).toBe(200);
+    expect(routeRes.body.agent).toBe("knowledge-agent");
+    expect(routeRes.body.auditRecorded).toBe(false);
+    expect(capturedGatewayExec?.preflight?.routing).toEqual({
+      workflowId: "knowledge-readonly",
+      agentId: "knowledge-agent",
+      readOnly: true,
+    });
+
+    // 2. Signed raw-byte tampering detected at API boundary before JSON parsing/identity lookup.
+    const badRawSig = await invokeApi(routingApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+        ...createWebChannelSignatureHeaders({
+          secret: TEST_WEB_CHANNEL_SECRET,
+          channelId: "web",
+          rawBodyText: '{"text":"Find the travel policy"}',
+          nonce: "api-raw-mismatch",
+        }),
+      },
+      body: '{"text": "Find the travel policy"}', // differs by 1 space in wire bytes!
+    });
+    expect(badRawSig.status).toBe(401);
+    expect((badRawSig.body.error as { code: string }).code).toBe("authentication_required");
+
+    // 3. Invalid JSON properly signed fails cleanly with 400 invalid_request_body.
+    const invalidJsonRes = await invokeApi(routingApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: "{not-valid-json",
+    });
+    expect(invalidJsonRes.status).toBe(400);
+    expect((invalidJsonRes.body.error as { code: string }).code).toBe("validation_failed");
+    expect(
+      (invalidJsonRes.body.error as { details: Array<{ issue: string }> }).details[0]?.issue
+    ).toBe("invalid_json");
+
+    // 4. Execution throw at HTTP boundary returns 500 internal_error without leaking error details or executionId.
+    const execFailApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      onExecution: async () => {
+        throw new Error("top_secret_internal_db_error");
+      },
+    });
+    const execFailRes = await invokeApi(execFailApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(execFailRes.status).toBe(500);
+    expect((execFailRes.body.error as { code: string }).code).toBe("internal_error");
+    expect(execFailRes.body.executionId).toBeUndefined();
+    expect(JSON.stringify(execFailRes.body)).not.toContain("top_secret_internal_db_error");
+
+    // 5. Configured auditSink failing pre-execution stops execution with 500 internal_error.
+    const onExecPreAudit = vi.fn(async () => {});
+    const preAuditFailApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      auditSink: {
+        async record(event) {
+          if (event.action === "gateway.request.authorized") {
+            throw new Error("audit_offline");
+          }
+        },
+      },
+      onExecution: onExecPreAudit,
+    });
+    const preAuditFailRes = await invokeApi(preAuditFailApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(preAuditFailRes.status).toBe(500);
+    expect((preAuditFailRes.body.error as { code: string }).code).toBe("internal_error");
+    expect(onExecPreAudit).not.toHaveBeenCalled();
+
+    // 6. Configured auditSink failing post-execution returns 200 accepted with honest auditRecorded: false.
+    const postAuditFailApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      auditSink: {
+        async record(event) {
+          if (event.action === "gateway.request.accepted") {
+            throw new Error("post_audit_timeout");
+          }
+        },
+      },
+      onExecution: async () => {},
+    });
+    const postAuditFailRes = await invokeApi(postAuditFailApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(postAuditFailRes.status).toBe(200);
+    expect(postAuditFailRes.body.status).toBe("accepted");
+    expect(postAuditFailRes.body.auditRecorded).toBe(false);
+
+    // 7. Stream failure returns 400 safely and unexpected top-level failure returns standardized 500 ApiErrorEnvelope without crashing.
+    const brokenReq = new Readable({
+      read() {
+        this.destroy(new Error("socket_reset_secret"));
+      },
+    }) as unknown as IncomingMessage;
+    brokenReq.method = "POST";
+    brokenReq.url = "/v1/requests";
+    brokenReq.headers = { "content-type": "application/json" };
+    let streamStatus = 0;
+    let streamBody = "";
+    const streamRes = {
+      writeHead(s: number) {
+        streamStatus = s;
+        return this;
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk !== undefined) streamBody += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+        return this;
+      },
+    } as unknown as ServerResponse;
+    await routingApp.handleRequest(brokenReq, streamRes);
+    expect(streamStatus).toBe(400);
+    expect(streamBody).not.toContain("socket_reset_secret");
+
+    const crashReq = new Readable({
+      read() {
+        this.push(Buffer.from(JSON.stringify({ text: "Find policy" }), "utf8"));
+        this.push(null);
+      },
+    }) as unknown as IncomingMessage;
+    crashReq.method = "POST";
+    crashReq.url = "/v1/requests";
+    Object.defineProperty(crashReq, "headers", {
+      get() {
+        throw new Error("unexpected_top_level_crash_secret");
+      },
+    });
+    let crashStatus = 0;
+    let crashBody = "";
+    const crashRes = {
+      writeHead(s: number) {
+        crashStatus = s;
+        return this;
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk !== undefined) crashBody += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+        return this;
+      },
+    } as unknown as ServerResponse;
+    await routingApp.handleRequest(crashReq, crashRes);
+    expect(crashStatus).toBe(500);
+    const parsedCrashErr = JSON.parse(crashBody) as { error: { code: string }; correlationId?: string };
+    expect(parsedCrashErr.error.code).toBe("internal_error");
+    expect(crashBody).not.toContain("unexpected_top_level_crash_secret");
   });
 });

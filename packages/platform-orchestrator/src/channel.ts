@@ -22,7 +22,10 @@ export const DEFAULT_MAX_TEXT_LENGTH = 16_000;
 export const DEFAULT_MAX_ATTACHMENT_REFS = 32;
 export const DEFAULT_MAX_REF_LENGTH = 256;
 export const DEFAULT_MAX_CHANNEL_CLOCK_SKEW_MS = 300_000;
+export const MAX_ALLOWED_CLOCK_SKEW_MS = 86_400_000;
 export const DEFAULT_MAX_REPLAY_ENTRIES = 10_000;
+export const MAX_ALLOWED_REPLAY_ENTRIES = 1_000_000;
+export const MAX_CANONICAL_JSON_DEPTH = 32;
 
 export interface ChannelBoundaryVerificationInput {
   readonly channelId: string;
@@ -30,6 +33,7 @@ export interface ChannelBoundaryVerificationInput {
   readonly requestId: Identifier;
   readonly correlationId: Identifier;
   readonly evidence?: unknown;
+  readonly isEnvelopeVerification?: boolean;
 }
 
 export interface ChannelBoundaryVerifierPort {
@@ -37,7 +41,7 @@ export interface ChannelBoundaryVerifierPort {
 }
 
 export interface RawWebChannelEvent {
-  readonly body: unknown;
+  readonly body?: unknown;
   readonly rawBodyText?: string;
   readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>>;
   readonly externalActorRef?: string;
@@ -65,6 +69,100 @@ export interface HmacChannelBoundaryVerifierOptions {
   readonly maxReplayEntries?: number;
 }
 
+/**
+ * Produces a deterministic JSON representation using descriptor-safe own-property
+ * reads and lexicographically sorted object keys so signed-body comparisons and
+ * canonical payload signatures are independent of key insertion order.
+ */
+export function canonicalJsonStringify(
+  value: unknown,
+  depth = 0,
+  seen?: Set<object>
+): string | undefined {
+  if (depth > MAX_CANONICAL_JSON_DEPTH) {
+    return undefined;
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? JSON.stringify(value) : undefined;
+  }
+  if (typeof value !== "object") {
+    return undefined;
+  }
+
+  const visited = seen ?? new Set<object>();
+  if (visited.has(value)) {
+    return undefined;
+  }
+  visited.add(value);
+
+  try {
+    if (Array.isArray(value)) {
+      const items: string[] = [];
+      for (let i = 0; i < value.length; i++) {
+        const elemProp = readOwnDataProperty(value, String(i));
+        if (elemProp.kind !== "data") {
+          return undefined;
+        }
+        const serialized = canonicalJsonStringify(elemProp.value, depth + 1, visited);
+        if (serialized === undefined) {
+          return undefined;
+        }
+        items.push(serialized);
+      }
+      return `[${items.join(",")}]`;
+    }
+
+    const inspected = inspectPlainOwnRecord(value);
+    if (!inspected.ok) {
+      return undefined;
+    }
+    const sortedKeys = [...inspected.keys].sort();
+    const parts: string[] = [];
+    for (const key of sortedKeys) {
+      const propVal = inspected.values[key];
+      if (propVal === undefined) {
+        continue;
+      }
+      const serialized = canonicalJsonStringify(propVal, depth + 1, visited);
+      if (serialized === undefined) {
+        return undefined;
+      }
+      parts.push(`${JSON.stringify(key)}:${serialized}`);
+    }
+    return `{${parts.join(",")}}`;
+  } catch {
+    return undefined;
+  } finally {
+    visited.delete(value);
+  }
+}
+
+/**
+ * Produces a canonical serialization binding all security-relevant fields of a
+ * normalized `RequestEnvelope` (`requestId`, `channel`, `externalActorRef`,
+ * `installationRef`, `text`, `attachmentRefs`, `locale`, `replyRef`,
+ * `clientRequestId`, `receivedAt`, `correlationId`).
+ */
+export function canonicalizeRequestEnvelope(envelope: RequestEnvelope): string {
+  return JSON.stringify([
+    "niop-envelope-v1",
+    envelope.requestId,
+    envelope.channel,
+    envelope.externalActorRef,
+    envelope.installationRef,
+    envelope.text,
+    [...envelope.attachmentRefs],
+    envelope.locale ?? null,
+    envelope.replyRef ?? null,
+    envelope.clientRequestId ?? null,
+    envelope.receivedAt,
+    envelope.correlationId,
+  ]);
+}
+
 export function createWebChannelSignatureHeaders(input: {
   readonly secret: string;
   readonly channelId?: string;
@@ -88,6 +186,30 @@ export function createWebChannelSignatureHeaders(input: {
   });
 }
 
+export function createNormalizedEnvelopeSignatureHeaders(input: {
+  readonly secret: string;
+  readonly envelope: RequestEnvelope;
+  readonly timestampMs?: number;
+  readonly nonce?: string;
+}): Readonly<Record<string, string>> {
+  const secret = input.secret.trim();
+  if (!secret) {
+    throw new Error("channel_signing_secret_required");
+  }
+  const timestamp = String(input.timestampMs ?? Date.now());
+  const nonce = (input.nonce ?? crypto.randomUUID()).trim();
+  const canonicalEnvelope = canonicalizeRequestEnvelope(input.envelope);
+  const payload = `${input.envelope.channel}:${timestamp}:${nonce}:${canonicalEnvelope}`;
+  const signature = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("hex");
+  return Object.freeze({
+    "x-niop-channel-timestamp": timestamp,
+    "x-niop-channel-nonce": nonce,
+    "x-niop-channel-signature": signature,
+    "x-niop-request-id": input.envelope.requestId,
+    "x-niop-correlation-id": input.envelope.correlationId,
+  });
+}
+
 function readSingleHeaderValue(
   headers: Readonly<Record<string, unknown>>,
   headerName: string
@@ -101,10 +223,11 @@ function readSingleHeaderValue(
 }
 
 /**
- * Cryptographic HMAC-SHA256 channel-boundary verifier for web edge/BFF requests or
- * signed normalized evidence. Validates shared secret HMAC, channel binding,
- * bounded timestamp freshness, and process-local ephemeral nonce replay protection
- * (ADR-008 Option A). Does not perform M1-02 user authentication.
+ * Cryptographic HMAC-SHA256 channel-boundary verifier for web edge/BFF requests and
+ * signed normalized envelopes. Validates shared secret HMAC over the exact verified
+ * bytes or canonical envelope, channel binding, request/correlation identity binding,
+ * bounded timestamp freshness, and fail-closed process-local ephemeral nonce replay
+ * protection (ADR-008 Option A). Does not perform M1-02 user authentication.
  */
 export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort {
   private readonly secret: string;
@@ -120,12 +243,31 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
     if (!secret) {
       throw new Error("channel_signing_secret_required");
     }
+    const maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_MAX_CHANNEL_CLOCK_SKEW_MS;
+    if (
+      typeof maxClockSkewMs !== "number" ||
+      !Number.isSafeInteger(maxClockSkewMs) ||
+      maxClockSkewMs <= 0 ||
+      maxClockSkewMs > MAX_ALLOWED_CLOCK_SKEW_MS
+    ) {
+      throw new Error("invalid_max_clock_skew_ms");
+    }
+    const maxReplayEntries = options.maxReplayEntries ?? DEFAULT_MAX_REPLAY_ENTRIES;
+    if (
+      typeof maxReplayEntries !== "number" ||
+      !Number.isSafeInteger(maxReplayEntries) ||
+      maxReplayEntries <= 0 ||
+      maxReplayEntries > MAX_ALLOWED_REPLAY_ENTRIES
+    ) {
+      throw new Error("invalid_max_replay_entries");
+    }
+
     this.secret = secret;
     this.channelId = (options.channelId ?? "web").trim() || "web";
-    this.maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_MAX_CHANNEL_CLOCK_SKEW_MS;
+    this.maxClockSkewMs = maxClockSkewMs;
     this.nowMsProvider = options.nowMsProvider ?? (() => Date.now());
     this.preventReplay = options.preventReplay ?? true;
-    this.maxReplayEntries = options.maxReplayEntries ?? DEFAULT_MAX_REPLAY_ENTRIES;
+    this.maxReplayEntries = maxReplayEntries;
   }
 
   async verify(input: ChannelBoundaryVerificationInput): Promise<ChannelVerificationResult> {
@@ -140,9 +282,25 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
     let headersRecord: Readonly<Record<string, unknown>> | undefined;
     let payloadText: string | undefined;
 
-    if (input.evidence !== undefined) {
+    if (input.isEnvelopeVerification) {
+      if (input.evidence === undefined || input.evidence === null) {
+        return Object.freeze({
+          verified: false,
+          reasonCode: "missing_channel_verification_evidence",
+          eventId: input.requestId,
+        });
+      }
       const evInspect = inspectPlainOwnRecord(input.evidence);
       if (!evInspect.ok) {
+        return Object.freeze({
+          verified: false,
+          reasonCode: evInspect.reasonCode,
+          eventId: input.requestId,
+        });
+      }
+      if (evInspect.values.rawBodyText !== undefined) {
+        // Explicit normalized-envelope verification must sign the canonical envelope itself,
+        // not an unverified/unrelated rawBodyText string.
         return Object.freeze({
           verified: false,
           reasonCode: "invalid_channel_evidence",
@@ -154,7 +312,60 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
         if (!hdrInspect.ok) {
           return Object.freeze({
             verified: false,
-            reasonCode: "invalid_channel_headers",
+            reasonCode: hdrInspect.reasonCode,
+            eventId: input.requestId,
+          });
+        }
+        headersRecord = hdrInspect.values;
+      } else {
+        headersRecord = evInspect.values;
+      }
+
+      const envValidated = validateAndFreezeRequestEnvelope(input.rawEvent);
+      if (!envValidated.valid || !envValidated.envelope) {
+        return Object.freeze({
+          verified: false,
+          reasonCode: envValidated.reasonCode ?? "invalid_request_envelope",
+          eventId: input.requestId,
+        });
+      }
+      const env = envValidated.envelope;
+      if (env.requestId !== input.requestId || env.correlationId !== input.correlationId) {
+        return Object.freeze({
+          verified: false,
+          reasonCode: "channel_evidence_identity_mismatch",
+          eventId: input.requestId,
+        });
+      }
+      const headerReqId = readSingleHeaderValue(headersRecord, "x-niop-request-id");
+      const headerCorrId = readSingleHeaderValue(headersRecord, "x-niop-correlation-id");
+      if (
+        (headerReqId !== undefined && headerReqId !== env.requestId) ||
+        (headerCorrId !== undefined && headerCorrId !== env.correlationId)
+      ) {
+        return Object.freeze({
+          verified: false,
+          reasonCode: "channel_evidence_identity_mismatch",
+          eventId: input.requestId,
+        });
+      }
+
+      payloadText = canonicalizeRequestEnvelope(env);
+    } else if (input.evidence !== undefined) {
+      const evInspect = inspectPlainOwnRecord(input.evidence);
+      if (!evInspect.ok) {
+        return Object.freeze({
+          verified: false,
+          reasonCode: evInspect.reasonCode,
+          eventId: input.requestId,
+        });
+      }
+      if (evInspect.values.headers !== undefined) {
+        const hdrInspect = inspectPlainOwnRecord(evInspect.values.headers);
+        if (!hdrInspect.ok) {
+          return Object.freeze({
+            verified: false,
+            reasonCode: hdrInspect.reasonCode,
             eventId: input.requestId,
           });
         }
@@ -164,11 +375,6 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
       }
       if (typeof evInspect.values.rawBodyText === "string") {
         payloadText = evInspect.values.rawBodyText;
-      } else {
-        const rawInspect = inspectPlainOwnRecord(input.rawEvent);
-        if (rawInspect.ok) {
-          payloadText = JSON.stringify(rawInspect.values);
-        }
       }
     } else {
       const rawInspect = inspectPlainOwnRecord(input.rawEvent);
@@ -184,7 +390,7 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
         if (!hdrInspect.ok) {
           return Object.freeze({
             verified: false,
-            reasonCode: "invalid_channel_headers",
+            reasonCode: hdrInspect.reasonCode,
             eventId: input.requestId,
           });
         }
@@ -193,7 +399,7 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
       if (typeof rawInspect.values.rawBodyText === "string") {
         payloadText = rawInspect.values.rawBodyText;
       } else if (rawInspect.values.body !== undefined) {
-        payloadText = JSON.stringify(rawInspect.values.body);
+        payloadText = canonicalJsonStringify(rawInspect.values.body);
       }
     }
 
@@ -268,8 +474,7 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
           this.seenNonces.delete(key);
         }
       }
-      const replayKey = `${timestampRaw}:${nonceRaw}`;
-      if (this.seenNonces.has(replayKey)) {
+      if (this.seenNonces.has(nonceRaw)) {
         return Object.freeze({
           verified: false,
           reasonCode: "channel_replay_detected",
@@ -277,12 +482,14 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
         });
       }
       if (this.seenNonces.size >= this.maxReplayEntries) {
-        const oldestKey = this.seenNonces.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.seenNonces.delete(oldestKey);
-        }
+        // Fail closed when unexpired replay entries exhaust capacity; never evict unexpired nonces.
+        return Object.freeze({
+          verified: false,
+          reasonCode: "channel_replay_capacity_exceeded",
+          eventId: input.requestId,
+        });
       }
-      this.seenNonces.set(replayKey, timestampMs + this.maxClockSkewMs);
+      this.seenNonces.set(nonceRaw, timestampMs + this.maxClockSkewMs);
     }
 
     return Object.freeze({
@@ -570,9 +777,11 @@ export function validateChannelVerificationResult(
 
 /**
  * Web-first channel adapter boundary implementing `ChannelAdapterPort`.
- * Enforces mandatory inbound `ChannelBoundaryVerifierPort` verification before body parsing,
- * descriptor-safe inspection without triggering getters/Proxies, forbidden security-field
- * rejection, and server-derived `channel` identity (never trusting `body.channel`).
+ * Enforces mandatory inbound `ChannelBoundaryVerifierPort` verification,
+ * binds signed `rawBodyText` deterministically to the normalized `RequestEnvelope`
+ * (parsing JSON exclusively from verified wire bytes when supplied), rejects
+ * accessor/Proxy traps and forbidden security fields, and sets authoritative
+ * server `channel` identity (never trusting `body.channel`).
  */
 export class WebChannelAdapter implements ChannelAdapterPort<RawWebChannelEvent> {
   readonly channelId: string;
@@ -626,7 +835,6 @@ export class WebChannelAdapter implements ChannelAdapterPort<RawWebChannelEvent>
       ? ev.receivedAt.trim()
       : this.nowProvider();
 
-    // Fail closed if a real channel boundary verifier is not configured.
     if (!this.verifier || typeof this.verifier.verify !== "function") {
       return {
         verification: Object.freeze({
@@ -659,18 +867,83 @@ export class WebChannelAdapter implements ChannelAdapterPort<RawWebChannelEvent>
       };
     }
 
-    const bodyInspect = inspectPlainOwnRecord(ev.body);
-    if (!bodyInspect.ok) {
-      return {
-        verification: Object.freeze({
-          verified: false,
-          reasonCode: bodyInspect.reasonCode,
-          eventId: requestId,
-        }),
-      };
+    let body: Readonly<Record<string, unknown>>;
+    if (ev.rawBodyText !== undefined) {
+      if (typeof ev.rawBodyText !== "string") {
+        return {
+          verification: Object.freeze({
+            verified: false,
+            reasonCode: "invalid_raw_body",
+            eventId: requestId,
+          }),
+        };
+      }
+      let parsedFromSignedBytes: unknown;
+      try {
+        parsedFromSignedBytes = JSON.parse(ev.rawBodyText || "{}");
+      } catch {
+        return {
+          verification: Object.freeze({
+            verified: false,
+            reasonCode: "invalid_json",
+            eventId: requestId,
+          }),
+        };
+      }
+      const signedInspect = inspectPlainOwnRecord(parsedFromSignedBytes);
+      if (!signedInspect.ok) {
+        return {
+          verification: Object.freeze({
+            verified: false,
+            reasonCode: signedInspect.reasonCode,
+            eventId: requestId,
+          }),
+        };
+      }
+
+      if (ev.body !== undefined) {
+        const bodyInspect = inspectPlainOwnRecord(ev.body);
+        if (!bodyInspect.ok) {
+          return {
+            verification: Object.freeze({
+              verified: false,
+              reasonCode: bodyInspect.reasonCode,
+              eventId: requestId,
+            }),
+          };
+        }
+        const canonicalSigned = canonicalJsonStringify(signedInspect.values);
+        const canonicalCallerBody = canonicalJsonStringify(bodyInspect.values);
+        if (
+          canonicalSigned === undefined ||
+          canonicalCallerBody === undefined ||
+          canonicalSigned !== canonicalCallerBody
+        ) {
+          return {
+            verification: Object.freeze({
+              verified: false,
+              reasonCode: "signed_body_mismatch",
+              eventId: requestId,
+            }),
+          };
+        }
+      }
+
+      body = signedInspect.values;
+    } else {
+      const bodyInspect = inspectPlainOwnRecord(ev.body);
+      if (!bodyInspect.ok) {
+        return {
+          verification: Object.freeze({
+            verified: false,
+            reasonCode: bodyInspect.reasonCode,
+            eventId: requestId,
+          }),
+        };
+      }
+      body = bodyInspect.values;
     }
 
-    const body = bodyInspect.values;
     const forbiddenFields = collectForbiddenSecurityFields(body);
     if (forbiddenFields.length > 0) {
       return {

@@ -36,6 +36,7 @@ import {
   type IntentClassifierPort,
   type MultiCapabilityClassifiedIntent,
   type RawWebChannelEvent,
+  type TenantResourceResolverPort,
 } from "@niop/platform-orchestrator";
 import {
   createApiErrorEnvelope,
@@ -81,7 +82,9 @@ export interface NiopApiOptions {
   readonly capabilityRegistry?: CapabilityDefinitionRegistryPort;
   readonly capabilityReadiness?: CapabilityReadinessPort;
   readonly moduleLifecycleService?: ModuleLifecycleReadinessPort;
+  readonly activeModulesByTenant?: ReadonlyMap<string, ReadonlySet<string>>;
   readonly integrationReadiness?: IntegrationReadinessCheckPort;
+  readonly tenantResourceResolver?: TenantResourceResolverPort;
   readonly intentClassifier?: IntentClassifierPort;
   readonly confidenceThreshold?: number;
   readonly auditSink?: AuditSinkPort;
@@ -105,7 +108,7 @@ function json(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-async function readBody(req: IncomingMessage): Promise<{ readonly parsed: unknown; readonly rawText: string }> {
+async function readRawBodyText(req: IncomingMessage): Promise<string> {
   let body = "";
   for await (const chunk of req) {
     body += chunk;
@@ -113,11 +116,7 @@ async function readBody(req: IncomingMessage): Promise<{ readonly parsed: unknow
       throw new Error("payload_too_large");
     }
   }
-  const rawText = body || "{}";
-  return {
-    parsed: JSON.parse(rawText),
-    rawText,
-  };
+  return body || "{}";
 }
 
 function extractBearerCredential(
@@ -297,22 +296,9 @@ function createDefaultIntentClassifier(): IntentClassifierPort {
         return {
           intentId: "knowledge_and_helpdesk",
           confidence: 0.9,
-          readOnly: false,
           capabilities: [
-            {
-              moduleId: "knowledge-assistant",
-              capability: "knowledge.query",
-              requiredPermissions: ["knowledge.read"],
-              requiredIntegrations: [],
-              resourceType: "knowledge_base",
-            },
-            {
-              moduleId: "it-helpdesk",
-              capability: "helpdesk.create",
-              requiredPermissions: ["helpdesk.ticket.create"],
-              requiredIntegrations: ["helpdesk-connector"],
-              resourceType: "helpdesk_ticket",
-            },
+            { moduleId: "knowledge-assistant", capability: "knowledge.query" },
+            { moduleId: "it-helpdesk", capability: "helpdesk.create" },
           ],
         };
       }
@@ -320,18 +306,7 @@ function createDefaultIntentClassifier(): IntentClassifierPort {
         return {
           intentId: "knowledge_query",
           confidence: 0.92,
-          readOnly: true,
-          capabilities: [
-            {
-              moduleId: "knowledge-assistant",
-              capability: "knowledge.query",
-              requiredPermissions: ["knowledge.read"],
-              requiredIntegrations: [],
-              resourceType: "knowledge_base",
-            },
-          ],
-          workflowId: "knowledge-readonly",
-          agentId: "knowledge-agent",
+          capabilities: [{ moduleId: "knowledge-assistant", capability: "knowledge.query" }],
         };
       }
       return undefined;
@@ -349,6 +324,8 @@ function createDefaultCapabilityRegistry(): InMemoryCapabilityDefinitionRegistry
       resourceType: "knowledge_base",
       riskLevel: "read",
       requiresApproval: false,
+      workflowId: "knowledge-readonly",
+      agentId: "knowledge-agent",
     },
     {
       capability: "helpdesk.create",
@@ -358,6 +335,7 @@ function createDefaultCapabilityRegistry(): InMemoryCapabilityDefinitionRegistry
       resourceType: "helpdesk_ticket",
       riskLevel: "reversible_write",
       requiresApproval: false,
+      workflowId: "helpdesk-intake",
     },
   ]);
 }
@@ -466,14 +444,14 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
     maxExecutionMs: 10000,
   });
 
-  const useExplicitDevDemoEntitlement =
+  const useExplicitDevDemoFixtures =
     !isProduction && !options.authorizationService && !options.grants;
   const grants =
     options.grants ??
     (isProduction ? new Map() : new Map([["org_demo:user_demo", new Set(["knowledge.read"])]]));
   const entitledTenants =
     options.entitledTenants ??
-    (useExplicitDevDemoEntitlement ? new Set(["org_demo"]) : new Set<string>());
+    (useExplicitDevDemoFixtures ? new Set(["org_demo"]) : new Set<string>());
   const authorizationService =
     options.authorizationService ?? buildDefaultAuthorizationService(grants, entitledTenants);
   const workflowState = options.workflowState ?? new InMemoryWorkflowState();
@@ -563,25 +541,59 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
   const readiness: CapabilityReadinessPort = options.capabilityReadiness ?? {
     async isModuleEnabled(tenantId, moduleId, capability) {
       if (options.moduleLifecycleService) {
-        const result = await options.moduleLifecycleService.checkReadiness(
-          {
-            tenantId,
-            actorId: "gateway_preflight",
-            roles: [],
-            channel: serverChannel,
-            correlationId: tenantId,
-          },
-          moduleId
-        );
-        if (!result.ready) {
+        try {
+          const result = await options.moduleLifecycleService.checkReadiness(
+            {
+              tenantId,
+              actorId: "gateway_preflight",
+              roles: [],
+              channel: serverChannel,
+              correlationId: tenantId,
+            },
+            moduleId
+          );
+          if (!result || result.ready !== true) {
+            return false;
+          }
+          const registered = modules.get(moduleId);
+          if (registered) {
+            if (registered.status === "deprecated" || registered.lifecycleStatus === "suspended") {
+              return false;
+            }
+            if (capability && !registered.capabilities.includes(capability)) {
+              return false;
+            }
+          }
+          return true;
+        } catch {
           return false;
         }
       }
-      const mod = modules.get(moduleId);
-      if (!mod || mod.status === "deprecated" || mod.lifecycleStatus === "suspended") {
-        return false;
+      if (options.activeModulesByTenant) {
+        const mod = modules.get(moduleId);
+        if (!mod || mod.status === "deprecated" || mod.lifecycleStatus === "suspended") {
+          return false;
+        }
+        if (capability && !mod.capabilities.includes(capability)) {
+          return false;
+        }
+        return options.activeModulesByTenant.get(tenantId)?.has(moduleId) === true;
       }
-      return capability ? mod.capabilities.includes(capability) : true;
+      // Explicit development-only demo fixture restricted strictly to org_demo + knowledge-assistant.
+      if (
+        !isProduction &&
+        tenantId === "org_demo" &&
+        moduleId === "knowledge-assistant"
+      ) {
+        const mod = modules.get(moduleId);
+        return Boolean(
+          mod &&
+            mod.status !== "deprecated" &&
+            mod.lifecycleStatus !== "suspended" &&
+            (!capability || mod.capabilities.includes(capability))
+        );
+      }
+      return false;
     },
     async isEntitled(tenantId, moduleId, capability) {
       if (options.entitlementService) {
@@ -594,7 +606,7 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
       if (options.entitledTenants) {
         return options.entitledTenants.has(tenantId);
       }
-      if (useExplicitDevDemoEntitlement) {
+      if (useExplicitDevDemoFixtures) {
         return entitledTenants.has(tenantId);
       }
       return false;
@@ -607,7 +619,7 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
           return false;
         }
       }
-      return integrationId === "knowledge.query";
+      return false;
     },
   };
 
@@ -618,6 +630,7 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
     identityAuthenticator: gatewayAuthenticator,
     classifier: options.intentClassifier ?? createDefaultIntentClassifier(),
     capabilityRegistry: options.capabilityRegistry ?? createDefaultCapabilityRegistry(),
+    tenantResourceResolver: options.tenantResourceResolver,
     readiness,
     authorizationService,
     confidenceThreshold: options.confidenceThreshold,
@@ -629,6 +642,9 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
         if (input.preflight.requiresApproval) {
           throw new Error("approval_required_non_executable");
         }
+        if (!input.preflight.routing?.workflowId) {
+          throw new Error("routing_unavailable");
+        }
         if (options.onGatewayExecute) {
           return options.onGatewayExecute(input);
         }
@@ -637,7 +653,7 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
         const execution: WorkflowExecution = {
           id: executionId,
           tenantId: input.tenantContext.tenantId,
-          workflowId: input.intent.workflowId ?? "knowledge-readonly",
+          workflowId: input.preflight.routing.workflowId,
           status: "completed",
           currentStep: "demo-response",
           idempotencyKey: input.envelope.requestId,
@@ -661,125 +677,139 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const requestId = crypto.randomUUID();
 
-    if (req.method === "GET" && req.url === "/health") {
-      return json(res, 200, {
-        status: "ok",
-        mode: nodeEnv,
-        persistence: "in-memory",
-        identity: identityMode,
-      });
-    }
-
-    if (req.method === "GET" && req.url === "/v1/health") {
-      return json(res, 200, {
-        status: "ok",
-        mode: nodeEnv,
-        persistence: "in-memory",
-        durability: "ephemeral",
-        identity: identityMode,
-        channel: serverChannel,
-      });
-    }
-
-    if (req.method !== "POST" || req.url !== "/v1/requests") {
-      return json(
-        res,
-        404,
-        createApiErrorEnvelope("resource_not_found", "Route not found.", requestId)
-      );
-    }
-
-    let bodyResult: { readonly parsed: unknown; readonly rawText: string };
     try {
-      bodyResult = await readBody(req);
-    } catch (error) {
-      const issue = error instanceof Error ? error.message : "invalid_json";
+      if (req.method === "GET" && req.url === "/health") {
+        return json(res, 200, {
+          status: "ok",
+          mode: nodeEnv,
+          persistence: "in-memory",
+          identity: identityMode,
+        });
+      }
+
+      if (req.method === "GET" && req.url === "/v1/health") {
+        return json(res, 200, {
+          status: "ok",
+          mode: nodeEnv,
+          persistence: "in-memory",
+          durability: "ephemeral",
+          identity: identityMode,
+          channel: serverChannel,
+        });
+      }
+
+      if (req.method !== "POST" || req.url !== "/v1/requests") {
+        return json(
+          res,
+          404,
+          createApiErrorEnvelope("resource_not_found", "Route not found.", requestId)
+        );
+      }
+
+      let rawBodyText: string;
+      try {
+        rawBodyText = await readRawBodyText(req);
+      } catch (error) {
+        const issue =
+          error instanceof Error && error.message === "request_body_too_large"
+            ? "request_body_too_large"
+            : "invalid_body";
+        return json(
+          res,
+          400,
+          createApiErrorEnvelope("validation_failed", "Invalid request body.", requestId, [{ issue }])
+        );
+      }
+
+      const credential = extractBearerCredential(
+        req.headers.authorization,
+        identityProvider.isDevelopmentSimulator
+      );
+      const requestedInstallationRef = readUntrustedInstallationSelection(
+        req.headers["x-niop-installation"]
+      );
+
+      const normalizedHeaders: Record<string, string | readonly string[] | undefined> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        normalizedHeaders[k.toLowerCase()] = v;
+      }
+
+      // Pass exact signed wire bytes only; WebChannelAdapter verifies HMAC BEFORE parsing JSON.
+      const outcome = await gateway.processRawEvent(
+        {
+          rawBodyText,
+          headers: normalizedHeaders,
+          requestId,
+          correlationId: requestId,
+          ...(requestedInstallationRef ? { installationRef: requestedInstallationRef } : {}),
+        },
+        { credential, requestedInstallationRef }
+      );
+
+      if (outcome.status === "accepted") {
+        const agentId = outcome.preflight.routing.agentId
+          ? agents.get(outcome.preflight.routing.agentId)?.id
+          : undefined;
+        return json(res, outcome.httpStatus, {
+          status: "accepted",
+          requestId: outcome.requestId,
+          correlationId: outcome.correlationId,
+          executionId: outcome.executionId,
+          auditRecorded: outcome.auditRecorded,
+          message: outcome.response.message,
+          ...(agentId ? { agent: agentId } : {}),
+          checkedCapabilities: outcome.preflight.checkedCapabilities.map((c) => c.capability),
+          checkedPermissions: outcome.preflight.checkedPermissions,
+        });
+      }
+
+      if (outcome.status === "needs_clarification") {
+        return json(res, outcome.httpStatus, {
+          status: "needs_clarification",
+          requestId: outcome.requestId,
+          correlationId: outcome.correlationId,
+          message: outcome.message,
+        });
+      }
+
+      if (outcome.status === "approval_required") {
+        return json(res, outcome.httpStatus, {
+          status: "approval_required",
+          requestId: outcome.requestId,
+          correlationId: outcome.correlationId,
+          reasonCode: outcome.reasonCode,
+          requiresApproval: outcome.requiresApproval,
+          policyIds: outcome.policyIds,
+          obligations: outcome.obligations,
+          checkedCapabilities: outcome.preflight.checkedCapabilities.map((c) => c.capability),
+          checkedPermissions: outcome.preflight.checkedPermissions,
+          message: outcome.message,
+          error: outcome.errorEnvelope.error,
+        });
+      }
+
+      // Post-auth authorization/preflight denials return branded denied status + error envelope.
+      if (outcome.tenantId && outcome.httpStatus !== 500) {
+        return json(res, outcome.httpStatus, {
+          status: "denied",
+          requestId: outcome.requestId,
+          correlationId: outcome.correlationId,
+          reasonCode: outcome.reasonCode,
+          message: outcome.message,
+          error: outcome.errorEnvelope.error,
+        });
+      }
+
+      return json(res, outcome.httpStatus, outcome.errorEnvelope);
+    } catch {
       return json(
         res,
-        400,
-        createApiErrorEnvelope("validation_failed", "Invalid request body.", requestId, [{ issue }])
+        500,
+        createApiErrorEnvelope("internal_error", "Internal request processing error.", requestId, [
+          { issue: "internal_error" },
+        ])
       );
     }
-
-    const credential = extractBearerCredential(
-      req.headers.authorization,
-      identityProvider.isDevelopmentSimulator
-    );
-    const requestedInstallationRef = readUntrustedInstallationSelection(
-      req.headers["x-niop-installation"]
-    );
-
-    const normalizedHeaders: Record<string, string | readonly string[] | undefined> = {};
-    for (const [k, v] of Object.entries(req.headers)) {
-      normalizedHeaders[k.toLowerCase()] = v;
-    }
-
-    const outcome = await gateway.processRawEvent(
-      {
-        body: bodyResult.parsed,
-        rawBodyText: bodyResult.rawText,
-        headers: normalizedHeaders,
-        requestId,
-        correlationId: requestId,
-        ...(requestedInstallationRef ? { installationRef: requestedInstallationRef } : {}),
-      },
-      { credential, requestedInstallationRef }
-    );
-
-    if (outcome.status === "accepted") {
-      const agentId = outcome.intent.agentId
-        ? agents.get(outcome.intent.agentId)?.id
-        : undefined;
-      return json(res, outcome.httpStatus, {
-        status: "accepted",
-        requestId: outcome.requestId,
-        correlationId: outcome.correlationId,
-        executionId: outcome.executionId,
-        message: outcome.response.message,
-        ...(agentId ? { agent: agentId } : {}),
-        checkedCapabilities: outcome.preflight.checkedCapabilities.map((c) => c.capability),
-        checkedPermissions: outcome.preflight.checkedPermissions,
-      });
-    }
-
-    if (outcome.status === "needs_clarification") {
-      return json(res, outcome.httpStatus, {
-        status: "needs_clarification",
-        requestId: outcome.requestId,
-        correlationId: outcome.correlationId,
-        message: outcome.message,
-      });
-    }
-
-    if (outcome.status === "approval_required") {
-      return json(res, outcome.httpStatus, {
-        status: "approval_required",
-        requestId: outcome.requestId,
-        correlationId: outcome.correlationId,
-        reasonCode: outcome.reasonCode,
-        requiresApproval: outcome.requiresApproval,
-        policyIds: outcome.policyIds,
-        obligations: outcome.obligations,
-        checkedCapabilities: outcome.preflight.checkedCapabilities.map((c) => c.capability),
-        checkedPermissions: outcome.preflight.checkedPermissions,
-        message: outcome.message,
-        error: outcome.errorEnvelope.error,
-      });
-    }
-
-    // Post-auth authorization/preflight denials return branded denied status + error envelope.
-    if (outcome.tenantId) {
-      return json(res, outcome.httpStatus, {
-        status: "denied",
-        requestId: outcome.requestId,
-        correlationId: outcome.correlationId,
-        reasonCode: outcome.reasonCode,
-        message: outcome.message,
-        error: outcome.errorEnvelope.error,
-      });
-    }
-
-    return json(res, outcome.httpStatus, outcome.errorEnvelope);
   };
 
   const server = createServer(handleRequest);
