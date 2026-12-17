@@ -1,14 +1,25 @@
 # `@niop/storage-ports`
 
-Product-agnostic persistence, object-storage, outbox, queue, transaction, and idempotency contracts under **ADR-008 Option A**.
+Product-agnostic persistence ports, ephemeral in-memory storage adapter, capability integrity & production gate, mandatory authority-bound tenant isolation, atomic Model A/B outbox & queue leases, monotonic object revisions, idempotency store, and process-local background execution foundation under **ADR-008 Option A** and **ADR-009**.
 
-## Ephemeral & Process-Local Boundaries
-- `InMemoryKeyValueStore` explicitly declares `durability: "ephemeral"` and `sharedAcrossInstances: false`.
-- In-memory state is lost on process restart and does not coordinate across multiple instances.
-- Durable adapters (such as PostgreSQL or managed queues) belong in separate adapter packages and must pass the repository conformance suite before production use.
+## Provided Capabilities (M1-01 + M1-09 Corrective Cycle 8 — Completed; Pending Independent Re-Review)
 
-## Main Exports
-- `KeyValueStore`, `InMemoryKeyValueStore`
-- `StorageCapabilities`, `TenantScope`, `VersionedRecord`, `assertNonEmptyTenantScope`
-- `TenantScopedRepository<T>`, `TransactionManager`, `IdempotencyStore`, `StorageAdapter`
-- `ObjectStoragePort`, `OutboxStore`, `QueuePort`
+- **Baseline Ports (`repository-ports.ts`, M1-01 preserved):** `StorageCapabilities`, `TenantScope`, `TenantScopedRepository<T>`, `TransactionManager`, `IdempotencyStore`, `ObjectStoragePort`, `OutboxStore`, `QueuePort`, `StorageAdapter`, and `InMemoryKeyValueStore`.
+- **Hermetic Self-Contained Published Package (`package.json` `"files": ["dist", "README.md"]`, Cycles 7–8):** Published package tarballs have zero runtime dependencies (`devDependencies` holds workspace packages only for monorepo build/test) and contain strictly `package.json`, `README.md`, and `dist/**` (`dist/index.js` + `10` public `.d.ts` files including standalone `dist/shared-contracts.d.ts` — `12` total entries). `src/**`, `scripts/**`, `tsconfig.json`, all `*.test.ts` files, `authority-internals.ts`, and composition modules are excluded from the published tarball, `dist/index.js` contains zero `@niop/*` imports, internal factory helpers are tree-shaken out of `dist/index.js` and omitted from all `.d.ts` declarations, and clean `npm install <tarball.tgz>` outside the monorepo resolves runtime + TypeScript declarations directly without workspace symlinks.
+- **Sealed Application Composition Boundary (`apps/api/src/storage-composition.ts`, `scripts/build-dist.mjs`, Cycles 6–8):** `trusted-composition.ts` and `claimExclusiveApiStorageCompositionFactory()` are completely removed from `@niop/storage-ports`. Trusted server composition lives exclusively inside `apps/api` (`apps/api/dist/main.js`, exporting only `createNiopApiApp`).
+- **Package Export & Introspection Boundary (`package.json` `"exports": { ".": ... }`, `src/index.ts`):** Exposes strictly `"."` (`Object.keys === ["."]`), blocking external subpath imports AND direct `file://` URL imports of standalone privileged authority helpers (`createTenantScopeAuthority`, `createSystemWorkerAuthority`, `AuthoritativeWorkerSecurityAuthority`, `readTrustedStorageScope`, `resolveAuthoritativeTenantScope`, `resolveAuthoritativeSystemWorker`, `beginSystemWorkerOperationAuth`, `revalidateSystemWorkerInLock`, `revalidateSealedScope`, `revalidateSealedScopeAsync`).
+- **Errors & Payload Safety (`storage-errors.ts`):** Typed `StorageError`, cyclic/depth/proxy/accessor-safe `clonePlainStorageValue`, `deepFreezeStorageValue`, `computeCanonicalStorageDigest`, and secret-redacting `sanitizeStorageFailureMessage`.
+- **Complete Capability Integrity & Production Gate (`capabilities.ts`):** Complete required schema validation, immutable ephemeral invariants (`createEphemeralStorageCapabilities`, `createEphemeralBackgroundCapabilities`), full canonical digest + `WeakMap` adapter/executor instance binding (`assertStorageAdapterForRuntimeMode`, `assertBackgroundExecutorForRuntimeMode`), and `STO-004` production fail-closed checks.
+- **Zero-Shadow Option-1 Authoritative Fencing (`authority-internals.ts`, `in-memory-storage.ts`, Cycles 6–8):** `AuthoritativeWorkerSecurityAuthority` eliminates all shadow RBAC, role, policy, principal, and membership copies. Instead, it requires M1-03 `FencedAuthorizationServicePort` (`authorizeWithRevision` + `SyncAuthorizationFencingOracle`) and M1-02 `AuthoritativeIdentityDirectoryPort` (`resolveLivePrincipal` + `SyncIdentityFencingOracle` with `verifyAuthoritativeDirectoryBindingSync`, immutable `resolveLivePrincipal` binding, monotonic lifecycle generations across `upsertPrincipal`/`activatePrincipal`/`deactivatePrincipal`/`suspendPrincipal`/`deletePrincipal`/`substitutePrincipal`, and same-actor `substitutePrincipal` + oracle actor-ID verification), failing closed if any oracle or resolver binding is missing, un-fenced, replaced, cross-actor mismatched, pending-mutation, or unavailable (`authoritative_authorization_fencing_required`, `authoritative_identity_fencing_required`, `worker_identity_mismatch`, `stale_worker_handle_after_deactivation`, `authoritative_authorization_unavailable`, `authoritative_identity_unavailable`, `authoritative_verification_unavailable`). Stage 1 evaluates live identity and revisioned RBAC/policy decisions; Stage 2 validates both synchronous fencing oracles inside `OUTBOX_LOCK_KEY` / `QUEUE_LOCK_KEY` before commit. **Limitation:** External/remote asynchronous IdPs or PDPs that do not provide an in-process synchronous fencing oracle are rejected fail-closed for privileged system-worker storage operations under ADR-008 Option A; distributed cross-process transactional fencing remains deferred to M1-14.
+- **In-Memory Idempotency (`in-memory-idempotency.ts`):** `InMemoryManagedIdempotencyStore` with `(tenantId, operationId, key)` isolation, TTL expiry, digest conflict detection, and frozen `capabilities`.
+- **In-Memory Storage Adapter (`in-memory-storage.ts`):** `InMemoryStorageAdapter`, `InMemoryTenantRepository<T>`, monotonic revision-tracked `InMemoryObjectStore`, Model A `InMemoryManagedOutboxStore` & `InMemoryManagedQueueAdapter`, and gated Model B `asSystemWorker(...)` with unified atomic `InternalClaimLease` ownership (`claimToken`, owner verification, deterministic expiry), non-escaping transactional claims, isolated `TransactionWorkspace` staging, and `AsyncLocalStorage` nested-transaction rejection.
+- **Process-Local Background Executor (`background-execution.ts`):** Closed handler registry, mandatory `acceptedAuthority`, pre/post-authorizer execution-time sync + async scope/membership TOCTOU revalidation (`revalidateSealedScopeAsync`), `AbortSignal` cancellation, bounded retries, optional idempotency, and deterministic single-flight `shutdown()`.
+
+## Integration Tests & Verification
+
+```powershell
+pnpm --dir niop-mvp1 --filter @niop/storage-ports build
+pnpm --dir niop-mvp1 --filter @niop/storage-ports test
+pnpm --dir niop-mvp1 --filter @niop/api test
+pnpm --dir niop-mvp1 test
+```

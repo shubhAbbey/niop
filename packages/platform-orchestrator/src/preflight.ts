@@ -22,8 +22,13 @@ function isValidRiskLevel(value: unknown): value is RiskLevel {
   return value === "read" || value === "reversible_write" || value === "high_impact";
 }
 
-function isNonBlank(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
+function isValidCanonicalEntityId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
+  );
 }
 
 /**
@@ -75,6 +80,10 @@ export interface IntentClassifierPort {
 /**
  * Authoritative, server-owned definition for a registered platform/module capability.
  */
+function isNonBlank(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 export interface TrustedCapabilityDefinition {
   readonly capability: string;
   readonly moduleId: string;
@@ -82,6 +91,7 @@ export interface TrustedCapabilityDefinition {
   readonly requiredIntegrations: readonly string[];
   readonly resourceType: string;
   readonly resourceId?: Identifier;
+  readonly resourceTenantId?: Identifier;
   readonly riskLevel: RiskLevel;
   readonly requiresApproval?: boolean;
   readonly workflowId?: string;
@@ -139,6 +149,7 @@ function cloneAndFreezeTrustedDefinition(def: TrustedCapabilityDefinition): Trus
     requiredIntegrations: Object.freeze(def.requiredIntegrations.map((i) => i.trim())),
     resourceType: def.resourceType.trim(),
     ...(def.resourceId !== undefined ? { resourceId: def.resourceId.trim() } : {}),
+    ...(def.resourceTenantId !== undefined ? { resourceTenantId: def.resourceTenantId } : {}),
     riskLevel: def.riskLevel,
     requiresApproval: def.requiresApproval === true || def.riskLevel === "high_impact",
     ...(def.workflowId !== undefined ? { workflowId: def.workflowId.trim() } : {}),
@@ -160,7 +171,10 @@ function isValidTrustedDefinition(candidate: unknown): candidate is TrustedCapab
   ) {
     return false;
   }
-  if (def.resourceId !== undefined && !isNonBlank(def.resourceId)) {
+  if (def.resourceId !== undefined && !isValidCanonicalEntityId(def.resourceId)) {
+    return false;
+  }
+  if (def.resourceTenantId !== undefined && !isValidCanonicalEntityId(def.resourceTenantId)) {
     return false;
   }
   if (def.workflowId !== undefined && !isNonBlank(def.workflowId)) {
@@ -286,6 +300,52 @@ export interface PreflightEvaluationInput {
   readonly authorizationService: AuthorizationServicePort;
   readonly tenantResourceResolver?: TenantResourceResolverPort;
   readonly mfaAssurance?: MfaAssuranceStatus;
+}
+
+function validateTenantResourceOutcome(
+  rawOutcome: unknown,
+  tenantContext: TenantContext,
+  expectedFixedResourceId?: Identifier
+): { readonly ok: true; readonly resourceId: Identifier } | { readonly ok: false; readonly reasonCode: string } {
+  const inspected = inspectPlainOwnRecord(rawOutcome);
+  if (!inspected.ok) {
+    return { ok: false, reasonCode: "invalid_resource_resolution" };
+  }
+  const outcome = inspected.values;
+  if (
+    outcome.ambiguous === true ||
+    outcome.multipleMatches === true ||
+    (Array.isArray(outcome.resourceIds) && outcome.resourceIds.length !== 1)
+  ) {
+    return { ok: false, reasonCode: "ambiguous_resource_resolution" };
+  }
+  if (outcome.allowed !== true) {
+    return {
+      ok: false,
+      reasonCode: isNonBlank(outcome.reasonCode)
+        ? outcome.reasonCode.trim()
+        : "cross_tenant_resource_denied",
+    };
+  }
+  if (!isValidCanonicalEntityId(outcome.resourceId)) {
+    return { ok: false, reasonCode: "missing_or_invalid_resource_id" };
+  }
+  if (expectedFixedResourceId !== undefined && outcome.resourceId !== expectedFixedResourceId) {
+    return { ok: false, reasonCode: "ambiguous_resource_resolution" };
+  }
+  if (!isValidCanonicalEntityId(tenantContext.tenantId)) {
+    return { ok: false, reasonCode: "invalid_tenant_context" };
+  }
+  if (outcome.resourceTenantId === undefined || outcome.resourceTenantId === null) {
+    return { ok: false, reasonCode: "missing_resource_tenant_ownership" };
+  }
+  if (!isValidCanonicalEntityId(outcome.resourceTenantId)) {
+    return { ok: false, reasonCode: "invalid_resource_tenant_ownership" };
+  }
+  if (outcome.resourceTenantId !== tenantContext.tenantId) {
+    return { ok: false, reasonCode: "cross_tenant_resource_denied" };
+  }
+  return { ok: true, resourceId: outcome.resourceId };
 }
 
 function freezeCapabilitySnapshot(cap: {
@@ -549,8 +609,9 @@ export async function evaluateMultiCapabilityPreflight(
       });
     }
 
-    // Resolve resource ID exclusively from authoritative definition or trusted tenant-scoped resolver.
-    let effectiveResourceId: Identifier | undefined = trustedDef.resourceId;
+    // Resolve resource ID exclusively from authoritative definition or trusted tenant-scoped resolver,
+    // requiring explicit exact tenant ownership confirmation (`resourceTenantId === tenantContext.tenantId`).
+    let effectiveResourceId: Identifier | undefined;
     if (trustedDef.resourceId !== undefined) {
       if (proposed.resourceIdHint !== undefined && proposed.resourceIdHint !== trustedDef.resourceId) {
         return denyPreflight({
@@ -560,6 +621,30 @@ export async function evaluateMultiCapabilityPreflight(
           policyIds: [],
         });
       }
+      if (!isValidCanonicalEntityId(trustedDef.resourceId)) {
+        return denyPreflight({
+          reasonCode: "permission_denied",
+          reason: "invalid_resource_id",
+          failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+          policyIds: [],
+        });
+      }
+      if (trustedDef.resourceTenantId !== undefined) {
+        if (
+          !isValidCanonicalEntityId(trustedDef.resourceTenantId) ||
+          !isValidCanonicalEntityId(tenantContext.tenantId) ||
+          trustedDef.resourceTenantId !== tenantContext.tenantId
+        ) {
+          return denyPreflight({
+            reasonCode: "permission_denied",
+            reason: "cross_tenant_resource_denied",
+            failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+            policyIds: [],
+          });
+        }
+        effectiveResourceId = trustedDef.resourceId;
+      }
+
       if (tenantResourceResolver && typeof tenantResourceResolver.resolveResource === "function") {
         let fixedOutcome: TenantResourceResolutionResult;
         try {
@@ -577,23 +662,37 @@ export async function evaluateMultiCapabilityPreflight(
             policyIds: [],
           });
         }
-        if (
-          !fixedOutcome ||
-          fixedOutcome.allowed !== true ||
-          !isNonBlank(fixedOutcome.resourceId) ||
-          (fixedOutcome.resourceTenantId !== undefined &&
-            fixedOutcome.resourceTenantId !== tenantContext.tenantId)
-        ) {
+        const validatedFixed = validateTenantResourceOutcome(
+          fixedOutcome,
+          tenantContext,
+          trustedDef.resourceId
+        );
+        if (!validatedFixed.ok) {
           return denyPreflight({
             reasonCode: "permission_denied",
-            reason: fixedOutcome?.reasonCode ?? "cross_tenant_resource_denied",
+            reason: validatedFixed.reasonCode,
             failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
             policyIds: [],
           });
         }
-        effectiveResourceId = fixedOutcome.resourceId.trim();
+        effectiveResourceId = validatedFixed.resourceId;
+      } else if (trustedDef.resourceTenantId === undefined) {
+        return denyPreflight({
+          reasonCode: "permission_denied",
+          reason: "missing_resource_tenant_ownership",
+          failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+          policyIds: [],
+        });
       }
     } else if (proposed.resourceIdHint !== undefined) {
+      if (!isValidCanonicalEntityId(proposed.resourceIdHint)) {
+        return denyPreflight({
+          reasonCode: "permission_denied",
+          reason: "invalid_resource_id",
+          failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
+          policyIds: [],
+        });
+      }
       if (!tenantResourceResolver || typeof tenantResourceResolver.resolveResource !== "function") {
         return denyPreflight({
           reasonCode: "permission_denied",
@@ -618,21 +717,16 @@ export async function evaluateMultiCapabilityPreflight(
           policyIds: [],
         });
       }
-      if (
-        !resourceOutcome ||
-        resourceOutcome.allowed !== true ||
-        !isNonBlank(resourceOutcome.resourceId) ||
-        (resourceOutcome.resourceTenantId !== undefined &&
-          resourceOutcome.resourceTenantId !== tenantContext.tenantId)
-      ) {
+      const validatedDynamic = validateTenantResourceOutcome(resourceOutcome, tenantContext);
+      if (!validatedDynamic.ok) {
         return denyPreflight({
           reasonCode: "permission_denied",
-          reason: resourceOutcome?.reasonCode ?? "cross_tenant_resource_denied",
+          reason: validatedDynamic.reasonCode,
           failedCapability: { moduleId: trustedDef.moduleId, capability: trustedDef.capability },
           policyIds: [],
         });
       }
-      effectiveResourceId = resourceOutcome.resourceId.trim();
+      effectiveResourceId = validatedDynamic.resourceId;
     }
 
     // Classifier cannot downgrade trusted risk classification.

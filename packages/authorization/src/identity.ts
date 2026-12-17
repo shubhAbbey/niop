@@ -6,15 +6,18 @@ import type {
   Identifier,
   IdentityCredentialInput,
   IdentityProviderPort,
+  IdentityStatus,
   IsoTimestamp,
   MfaAssuranceStatus,
   MfaStatusProviderPort,
   Principal,
   SessionManagerPort,
   SessionRecord,
+  SyncIdentityFencingOracle,
   TenantContext,
   TenantContextResolverPort,
   TenantMembership,
+  TenantMembershipStatus,
 } from "@niop/core-contracts";
 import {
   claimVerifiedAssignRoleActorRegistrar,
@@ -794,4 +797,479 @@ export function deriveVerifiedTenantContext(
     tenantInstallationId: snapshot.tenantInstallationId,
     mfaStatus: snapshot.mfaStatus,
   });
+}
+
+export interface AuthoritativeIdentityDirectorySeed {
+  readonly providerId?: string;
+  readonly principals?: readonly (Principal & { readonly credentialToken?: string })[];
+  readonly externalIdentities?: readonly ExternalIdentity[];
+  readonly installations?: readonly InstallationTenantMapping[];
+  readonly memberships?: readonly TenantMembership[];
+  readonly defaultInstallationByChannel?: Readonly<Record<string, Identifier>>;
+  readonly sessionInstallationBindings?: Readonly<Record<string, Identifier>>;
+  readonly serverAssignedRoles?: readonly string[];
+}
+
+const AUTHORITATIVE_IDENTITY_STATUSES = new Set<string>(["invited", "active", "suspended", "deactivated"]);
+
+/**
+ * Authoritative in-process M1-02 identity, external-identity, and tenant-membership directory
+ * exposing lifecycle mutation APIs, monotonic identity/actor revisions, deactivation-epoch
+ * tracking (reactivation never silently revives stale handles), and a synchronous M1-09 commit
+ * fencing oracle (`SyncIdentityFencingOracle`).
+ */
+export class InMemoryAuthoritativeIdentityDirectory
+  implements
+    IdentityProviderPort,
+    ExternalIdentityResolverPort,
+    DetailedTenantContextResolverPort,
+    ChannelInstallationBindingPort
+{
+  readonly providerId: string;
+  readonly isDevelopmentSimulator = false;
+
+  #revision = 0;
+  #pendingGlobal = 0;
+  readonly #actorRevisions = new Map<string, number>();
+  readonly #deactivationGenerations = new Map<string, number>();
+  readonly #pendingByActor = new Map<string, number>();
+  readonly #principals = new Map<string, Principal>();
+  readonly #tokensToSubject = new Map<string, string>();
+  readonly #externalIdentities = new Map<string, ExternalIdentity>();
+  readonly #installations = new Map<string, InstallationTenantMapping>();
+  readonly #memberships = new Map<string, TenantMembershipStatus>();
+  readonly #deletedPrincipals = new Set<string>();
+  readonly #defaultInstallationByChannel = new Map<string, string>();
+  readonly #sessionInstallationBindings = new Map<string, string>();
+  readonly #serverAssignedRoles: readonly string[];
+  #unavailable = false;
+  readonly #boundResolveLivePrincipal: (actorId: Identifier) => Promise<Principal>;
+  declare readonly resolveLivePrincipal: (actorId: Identifier) => Promise<Principal>;
+
+  constructor(seed: AuthoritativeIdentityDirectorySeed = {}) {
+    this.providerId = seed.providerId?.trim() || "oidc-niop-authoritative";
+    this.#serverAssignedRoles = [...(seed.serverAssignedRoles ?? ["operator"])];
+    this.#boundResolveLivePrincipal = this.#resolveLivePrincipalInternal.bind(this);
+    Object.defineProperty(this, "resolveLivePrincipal", {
+      value: this.#boundResolveLivePrincipal,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+
+    for (const p of seed.principals ?? []) {
+      const { credentialToken, ...rest } = p;
+      this.upsertPrincipal(rest, credentialToken);
+    }
+    for (const ext of seed.externalIdentities ?? []) {
+      this.registerExternalIdentity(ext);
+    }
+    for (const inst of seed.installations ?? []) {
+      this.registerInstallation(inst);
+    }
+    for (const mem of seed.memberships ?? []) {
+      this.setMembershipStatus(mem.tenantId, mem.userId, mem.status);
+    }
+    for (const [ch, ref] of Object.entries(seed.defaultInstallationByChannel ?? {})) {
+      this.#defaultInstallationByChannel.set(ch, ref);
+    }
+    for (const [tok, ref] of Object.entries(seed.sessionInstallationBindings ?? {})) {
+      this.#sessionInstallationBindings.set(tok, ref);
+    }
+  }
+
+  get revision(): number {
+    return this.#revision;
+  }
+
+  getActorRevision(actorId: Identifier): number {
+    return this.#actorRevisions.get(actorId) ?? 0;
+  }
+
+  getDeactivationGeneration(actorId: Identifier): number {
+    return this.#deactivationGenerations.get(actorId) ?? 0;
+  }
+
+  setUnavailable(unavailable: boolean): number {
+    this.#unavailable = unavailable;
+    this.#revision += 1;
+    return this.#revision;
+  }
+
+  /**
+   * Unfenced external asynchronous resolver overrides are prohibited for authoritative
+   * M1-02 directories bound to M1-09 commit fencing. Always fails closed.
+   */
+  setLivePrincipalResolverOverride(
+    _fn: ((actorId: Identifier) => Promise<Principal | readonly Principal[] | null | undefined>) | undefined
+  ): never {
+    throw new Error("authoritative_identity_fencing_required");
+  }
+
+  #advanceLifecycleGeneration(actorId: Identifier): number {
+    const next = (this.#deactivationGenerations.get(actorId) ?? 0) + 1;
+    this.#deactivationGenerations.set(actorId, next);
+    return next;
+  }
+
+  #bumpActorRevision(actorId?: Identifier): number {
+    this.#revision += 1;
+    if (actorId !== undefined) {
+      this.#actorRevisions.set(actorId, (this.#actorRevisions.get(actorId) ?? 0) + 1);
+    }
+    return this.#revision;
+  }
+
+  upsertPrincipal(principal: Principal, credentialToken?: string): number {
+    if (
+      !principal ||
+      typeof principal !== "object" ||
+      typeof principal.actorId !== "string" ||
+      !principal.actorId.trim() ||
+      typeof principal.subject !== "string" ||
+      !principal.subject.trim() ||
+      typeof principal.provider !== "string" ||
+      !principal.provider.trim() ||
+      typeof principal.status !== "string"
+    ) {
+      throw new Error("invalid_principal");
+    }
+
+    // Handle terminal "deleted" transitions monotonically via deletePrincipal.
+    if ((principal.status as string) === "deleted") {
+      return this.deletePrincipal(principal.actorId);
+    }
+
+    if (!AUTHORITATIVE_IDENTITY_STATUSES.has(principal.status)) {
+      throw new Error("invalid_principal");
+    }
+
+    const existing = this.#principals.get(principal.actorId);
+    const wasDeleted = this.#deletedPrincipals.has(principal.actorId);
+    this.#deletedPrincipals.delete(principal.actorId);
+
+    const invalidatesOrReactivatesHandle =
+      principal.status !== "active" ||
+      wasDeleted ||
+      (existing !== undefined && existing.status !== "active") ||
+      (existing !== undefined &&
+        (existing.subject !== principal.subject || existing.provider !== principal.provider));
+
+    if (invalidatesOrReactivatesHandle) {
+      this.#advanceLifecycleGeneration(principal.actorId);
+    }
+
+    this.#principals.set(principal.actorId, structuredClone(principal));
+    if (credentialToken && credentialToken.trim()) {
+      this.#tokensToSubject.set(credentialToken, principal.subject);
+    }
+    return this.#bumpActorRevision(principal.actorId);
+  }
+
+  activatePrincipal(actorId: Identifier): number {
+    const existing = this.#principals.get(actorId);
+    if (!existing) {
+      throw new Error("principal_not_found");
+    }
+    // Always preserves or monotonically advances `#deactivationGenerations` on reactivation.
+    if (existing.status !== "active") {
+      this.#advanceLifecycleGeneration(actorId);
+    }
+    this.#principals.set(actorId, { ...existing, status: "active" });
+    return this.#bumpActorRevision(actorId);
+  }
+
+  deactivatePrincipal(actorId: Identifier): number {
+    const existing = this.#principals.get(actorId);
+    if (!existing) {
+      throw new Error("principal_not_found");
+    }
+    this.#principals.set(actorId, { ...existing, status: "deactivated" });
+    this.#advanceLifecycleGeneration(actorId);
+    return this.#bumpActorRevision(actorId);
+  }
+
+  suspendPrincipal(actorId: Identifier): number {
+    const existing = this.#principals.get(actorId);
+    if (!existing) {
+      throw new Error("principal_not_found");
+    }
+    this.#principals.set(actorId, { ...existing, status: "suspended" });
+    this.#advanceLifecycleGeneration(actorId);
+    return this.#bumpActorRevision(actorId);
+  }
+
+  deletePrincipal(actorId: Identifier): number {
+    this.#principals.delete(actorId);
+    this.#deletedPrincipals.add(actorId);
+    this.#advanceLifecycleGeneration(actorId);
+    return this.#bumpActorRevision(actorId);
+  }
+
+  substitutePrincipal(actorId: Identifier, replacement: Principal): number {
+    if (
+      typeof actorId !== "string" ||
+      !actorId.trim() ||
+      !replacement ||
+      typeof replacement !== "object" ||
+      typeof replacement.actorId !== "string" ||
+      !replacement.actorId.trim() ||
+      typeof replacement.subject !== "string" ||
+      !replacement.subject.trim() ||
+      typeof replacement.provider !== "string" ||
+      !replacement.provider.trim() ||
+      typeof replacement.status !== "string" ||
+      !AUTHORITATIVE_IDENTITY_STATUSES.has(replacement.status)
+    ) {
+      throw new Error("invalid_principal");
+    }
+    if (replacement.actorId !== actorId) {
+      throw new Error("worker_identity_mismatch");
+    }
+    if (!this.#principals.has(actorId)) {
+      throw new Error("principal_not_found");
+    }
+    this.#principals.set(actorId, structuredClone(replacement));
+    this.#advanceLifecycleGeneration(actorId);
+    return this.#bumpActorRevision(actorId);
+  }
+
+  registerExternalIdentity(record: ExternalIdentity): number {
+    if (
+      !record.id.trim() ||
+      !record.provider.trim() ||
+      !record.providerSubject.trim() ||
+      !record.actorId.trim() ||
+      !record.tenantInstallationId.trim()
+    ) {
+      throw new Error("invalid_external_identity");
+    }
+    const key = `${record.provider}::${record.providerSubject}::${record.tenantInstallationId}`;
+    this.#externalIdentities.set(key, structuredClone(record));
+    return this.#bumpActorRevision(record.actorId);
+  }
+
+  revokeExternalIdentity(provider: string, providerSubject: string, installationRef: string): number {
+    const key = `${provider}::${providerSubject}::${installationRef}`;
+    const existing = this.#externalIdentities.get(key);
+    if (existing) {
+      this.#externalIdentities.set(key, { ...existing, status: "revoked" });
+      return this.#bumpActorRevision(existing.actorId);
+    }
+    this.#revision += 1;
+    return this.#revision;
+  }
+
+  registerInstallation(mapping: InstallationTenantMapping): number {
+    this.#installations.set(mapping.installationRef, structuredClone(mapping));
+    this.#revision += 1;
+    return this.#revision;
+  }
+
+  setInstallationStatus(installationRef: string, status: "active" | "suspended"): number {
+    const existing = this.#installations.get(installationRef);
+    if (!existing) {
+      throw new Error("installation_mapping_missing");
+    }
+    this.#installations.set(installationRef, { ...existing, status });
+    this.#revision += 1;
+    return this.#revision;
+  }
+
+  setMembershipStatus(tenantId: Identifier, actorId: Identifier, status: TenantMembershipStatus): number {
+    this.#memberships.set(`${tenantId}::${actorId}`, status);
+    return this.#bumpActorRevision(actorId);
+  }
+
+  revokeMembership(tenantId: Identifier, actorId: Identifier): number {
+    return this.setMembershipStatus(tenantId, actorId, "removed");
+  }
+
+  async #resolveLivePrincipalInternal(actorId: Identifier): Promise<Principal> {
+    if (this.#unavailable) {
+      throw new Error("authoritative_identity_unavailable");
+    }
+    const found = this.#principals.get(actorId);
+    if (!found) {
+      throw new Error("principal_not_found");
+    }
+    if (found.actorId !== actorId) {
+      throw new Error("worker_identity_mismatch");
+    }
+    return structuredClone(found);
+  }
+
+  getSyncFencingOracle(): SyncIdentityFencingOracle {
+    return {
+      getIdentityRevisionSync: (actorId) =>
+        actorId !== undefined ? this.#revision + (this.#actorRevisions.get(actorId) ?? 0) : this.#revision,
+      getDeactivationGenerationSync: (actorId) => this.#deactivationGenerations.get(actorId) ?? 0,
+      hasPendingIdentityMutationsSync: (actorId) =>
+        this.#pendingGlobal > 0 || (actorId !== undefined && (this.#pendingByActor.get(actorId) ?? 0) > 0),
+      verifyAuthoritativeDirectoryBindingSync: (directory, resolveFn) =>
+        directory === this && resolveFn === this.#boundResolveLivePrincipal,
+      verifyLiveIdentitySync: ({
+        actorId,
+        tenantId,
+        provisionedSubject,
+        provisionedProvider,
+        provisionedEpoch,
+        expectedIdentityRevision,
+      }) => {
+        if (this.#unavailable) {
+          return { valid: false, reasonCode: "authoritative_identity_unavailable" };
+        }
+        if (this.#pendingGlobal > 0 || (this.#pendingByActor.get(actorId) ?? 0) > 0) {
+          return { valid: false, reasonCode: "stale_worker_authorization_revoked" };
+        }
+        const currentRev = this.#revision + (this.#actorRevisions.get(actorId) ?? 0);
+        if (currentRev !== expectedIdentityRevision) {
+          return { valid: false, reasonCode: "stale_worker_authorization_revoked" };
+        }
+        const currentGen = this.#deactivationGenerations.get(actorId) ?? 0;
+        if (currentGen !== provisionedEpoch) {
+          return { valid: false, reasonCode: "stale_worker_handle_after_deactivation" };
+        }
+        const principal = this.#principals.get(actorId);
+        if (!principal) {
+          return { valid: false, reasonCode: "principal_not_found" };
+        }
+        if (principal.actorId !== actorId) {
+          return { valid: false, reasonCode: "worker_identity_mismatch" };
+        }
+        if (
+          (provisionedSubject !== undefined && principal.subject !== provisionedSubject) ||
+          (provisionedProvider !== undefined && principal.provider !== provisionedProvider)
+        ) {
+          return { valid: false, reasonCode: "worker_identity_mismatch" };
+        }
+        if (principal.status !== "active") {
+          return {
+            valid: false,
+            reasonCode:
+              principal.status === "deactivated"
+                ? "principal_deactivated"
+                : principal.status === "suspended"
+                  ? "principal_suspended"
+                  : "principal_inactive",
+          };
+        }
+        const memStatus = this.#memberships.get(`${tenantId}::${actorId}`);
+        if (memStatus !== "active") {
+          return {
+            valid: false,
+            reasonCode: memStatus ? "membership_inactive" : "membership_missing",
+          };
+        }
+        return {
+          valid: true,
+          principal: Object.freeze(structuredClone(principal)),
+          membershipStatus: memStatus,
+        };
+      },
+    };
+  }
+
+  async verifyCredential(input: IdentityCredentialInput): Promise<{ verified: boolean; reasonCode?: string }> {
+    if (this.#unavailable) {
+      return { verified: false, reasonCode: "provider_unavailable" };
+    }
+    if (!input || !input.tokenOrRef.trim()) {
+      return { verified: false, reasonCode: "authentication_required" };
+    }
+    const subject = this.#tokensToSubject.get(input.tokenOrRef);
+    if (!subject) {
+      return { verified: false, reasonCode: "invalid_credential" };
+    }
+    return { verified: true };
+  }
+
+  async resolvePrincipal(input: IdentityCredentialInput): Promise<Principal | undefined> {
+    if (this.#unavailable) {
+      throw new Error("authoritative_identity_unavailable");
+    }
+    const subject = this.#tokensToSubject.get(input.tokenOrRef);
+    if (!subject) {
+      return undefined;
+    }
+    for (const p of this.#principals.values()) {
+      if (p.subject === subject) {
+        return structuredClone(p);
+      }
+    }
+    return undefined;
+  }
+
+  resolve(provider: string, providerSubject: string, installationRef: string): Promise<ExternalIdentity | undefined>;
+  resolve(principal: Principal, installationRef: string, correlationId: Identifier): Promise<TenantContext | undefined>;
+  async resolve(
+    arg1: string | Principal,
+    arg2: string,
+    arg3: string
+  ): Promise<ExternalIdentity | TenantContext | undefined> {
+    if (typeof arg1 === "string") {
+      if (this.#unavailable) {
+        throw new Error("authoritative_identity_unavailable");
+      }
+      const found = this.#externalIdentities.get(`${arg1}::${arg2}::${arg3}`);
+      return found ? structuredClone(found) : undefined;
+    }
+    const outcome = await this.resolveDetailed(arg1, arg2, arg3, "web");
+    return outcome.ok ? outcome.context : undefined;
+  }
+
+  async resolveDetailed(
+    principal: Principal,
+    installationRef: string,
+    correlationId: Identifier,
+    channel: string
+  ): Promise<TenantResolutionOutcome> {
+    if (this.#unavailable) {
+      return { ok: false, reasonCode: "provider_unavailable" };
+    }
+    if (!principal) {
+      return { ok: false, reasonCode: "principal_not_found" };
+    }
+    const authoritativePrincipal = this.#principals.get(principal.actorId);
+    if (!authoritativePrincipal || authoritativePrincipal.status !== "active" || principal.status !== "active") {
+      return { ok: false, reasonCode: "principal_inactive" };
+    }
+    const inst = this.#installations.get(installationRef);
+    if (!inst || inst.status !== "active") {
+      return { ok: false, reasonCode: "installation_mapping_missing" };
+    }
+    const mem = this.#memberships.get(`${inst.tenantId}::${principal.actorId}`);
+    if (!mem) {
+      return { ok: false, reasonCode: "membership_missing" };
+    }
+    if (mem !== "active") {
+      return { ok: false, reasonCode: "membership_inactive" };
+    }
+    return {
+      ok: true,
+      context: {
+        tenantId: inst.tenantId,
+        actorId: principal.actorId,
+        roles: [...this.#serverAssignedRoles],
+        channel: channel.trim() || "web",
+        correlationId,
+      },
+    };
+  }
+
+  async resolveTrustedInstallation(
+    input: ChannelInstallationContextInput
+  ): Promise<ChannelInstallationBindingResult> {
+    const channel = input.channel.trim() || "web";
+    const bound = this.#sessionInstallationBindings.get(input.credential.tokenOrRef);
+    const primary = bound ?? this.#defaultInstallationByChannel.get(channel);
+    if (!primary || !primary.trim()) {
+      return { ok: false, reasonCode: "installation_mapping_missing" };
+    }
+    const requested = input.requestedInstallationRef?.trim();
+    if (!requested || requested === primary) {
+      return { ok: true, binding: { channel, installationRef: primary } };
+    }
+    return { ok: false, reasonCode: "untrusted_installation_selection" };
+  }
 }

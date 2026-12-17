@@ -62,7 +62,24 @@ importers:
 
   packages/core-contracts: {}
 
-  packages/integration-sdk: {}
+  packages/integration-sdk:
+    dependencies:
+      '@niop/authorization':
+        specifier: workspace:*
+        version: link:../authorization
+      '@niop/core-contracts':
+        specifier: workspace:*
+        version: link:../core-contracts
+      '@niop/storage-ports':
+        specifier: workspace:*
+        version: link:../storage-ports
+    devDependencies:
+      '@niop/module-sdk':
+        specifier: workspace:*
+        version: link:../module-sdk
+      '@niop/workflow-sdk':
+        specifier: workspace:*
+        version: link:../workflow-sdk
 
   packages/module-sdk:
     dependencies:
@@ -76,13 +93,23 @@ importers:
         specifier: workspace:*
         version: link:../core-contracts
 
-  packages/storage-ports: {}
+  packages/storage-ports:
+    dependencies:
+      '@niop/authorization':
+        specifier: workspace:*
+        version: link:../authorization
+      '@niop/core-contracts':
+        specifier: workspace:*
+        version: link:../core-contracts
 
   packages/workflow-sdk:
     dependencies:
       '@niop/core-contracts':
         specifier: workspace:*
         version: link:../core-contracts
+      '@niop/storage-ports':
+        specifier: workspace:*
+        version: link:../storage-ports
 
 packages:
 

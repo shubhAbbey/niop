@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import type { AuditEvent, AuthorizationServicePort } from "@niop/core-contracts";
 import {
   canonicalJsonStringify,
+  canonicalizeRawWebEventPayload,
   canonicalizeRequestEnvelope,
   createNormalizedEnvelopeSignatureHeaders,
   createWebChannelSignatureHeaders,
@@ -1183,6 +1184,8 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
       rawBodyText,
       timestampMs: nowMs,
       nonce: "nonce-wire-1",
+      requestId: "req-wire-1",
+      correlationId: "corr-wire-1",
     });
     const verifiedWire = await adapter.verifyAndNormalize({
       rawBodyText,
@@ -1733,5 +1736,592 @@ describe("M1-06 WebChannelAdapter, RequestGateway & multi-capability preflight",
       expect(bothFailOut.reason).toBe("execution_failed");
     }
     expect(auditAttempts).toBe(2); // authorized + failed (single attempt each, non-recursive)
+  });
+
+  it("cryptographically binds raw-event metadata to normalized RequestEnvelope and blocks metadata tampering or cross-request reuse (Final Cycle 2 Finding A)", async () => {
+    const secret = "hmac-raw-meta-secret";
+    let nowMs = 1_765_300_000_000;
+    const hmacVerifier = new HmacChannelBoundaryVerifier({
+      secret,
+      channelId: "web",
+      maxClockSkewMs: 60_000,
+      nowMsProvider: () => nowMs,
+    });
+    const strictIdentityAdapter = new WebChannelAdapter({
+      channelId: "web",
+      verifier: hmacVerifier,
+      requireIdentityMetadata: true,
+    });
+
+    const classifierSpy = vi.fn(async () => ({
+      intentId: "k_query",
+      confidence: 0.95,
+      capabilities: [{ moduleId: "knowledge-assistant", capability: "knowledge.query" }],
+    }));
+    const executeSpy = vi.fn(async () => ({ executionId: "exec_meta_1", status: "accepted" as const }));
+    const authSpy = vi.fn<GatewayIdentityAuthenticatorPort["authenticate"]>(async ({ envelope }) => ({
+      authenticated: true,
+      tenantContext: {
+        tenantId: "org_alpha",
+        actorId: "u_alpha",
+        roles: ["employee"],
+        channel: envelope.channel,
+        correlationId: envelope.correlationId,
+      },
+      externalActorRef: envelope.externalActorRef,
+      tenantInstallationId: envelope.installationRef,
+      mfaStatus: "verified" as const,
+      verifiedProof: { ok: true },
+    }));
+
+    const makeStrictGateway = (customAdapter = strictIdentityAdapter) =>
+      new RequestGateway({
+        channelAdapter: customAdapter,
+        channelVerifier: hmacVerifier,
+        expectedChannel: "web",
+        identityAuthenticator: {
+          authenticate: authSpy,
+          verifyProvenance: () => true,
+        },
+        classifier: { classify: classifierSpy },
+        capabilityRegistry: new InMemoryCapabilityDefinitionRegistry([
+          {
+            capability: "knowledge.query",
+            moduleId: "knowledge-assistant",
+            workflowId: "wf_knowledge_query",
+            requiredPermissions: ["knowledge.read"],
+            requiredIntegrations: [],
+            resourceType: "knowledge_base",
+            riskLevel: "read",
+          },
+        ]),
+        readiness: {
+          isModuleEnabled: async () => true,
+          isEntitled: async () => true,
+          isIntegrationReady: async () => true,
+        },
+        authorizationService: {
+          authorize: async () => ({ allowed: true, reason: "ok", policyIds: ["pol_1"] }),
+        },
+        executionPort: { execute: executeSpy },
+      });
+
+    const gw = makeStrictGateway();
+    const wireBody = { text: "Find travel policy", attachmentRefs: ["att-100"] };
+    const rawBodyText = JSON.stringify(wireBody);
+    const metaBase = {
+      requestId: "req-meta-1",
+      correlationId: "corr-meta-1",
+      externalActorRef: "sub_edge_alpha",
+      installationRef: "inst_edge_alpha",
+      receivedAt: "2026-12-14T10:00:00.000Z",
+    };
+
+    const signMeta = (nonce: string, overrides?: Partial<typeof metaBase> & { rawBodyText?: string }) =>
+      createWebChannelSignatureHeaders({
+        secret,
+        channelId: "web",
+        rawBodyText: overrides?.rawBodyText ?? rawBodyText,
+        timestampMs: nowMs,
+        nonce,
+        ...metaBase,
+        ...overrides,
+      });
+
+    // 1. Valid signed raw event with all authenticated metadata is accepted cleanly.
+    expect(canonicalizeRawWebEventPayload({ channelId: "web", rawBodyText, ...metaBase })).toContain("niop-raw-v2");
+    const validRes = await gw.processRawEvent(
+      {
+        rawBodyText,
+        headers: signMeta("nonce-meta-valid"),
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(validRes.status).toBe("accepted");
+    expect(executeSpy).toHaveBeenCalledTimes(1);
+    expect(classifierSpy).toHaveBeenCalledTimes(1);
+
+    // Clear spy counts to prove all subsequent denied cases cause 0 classifier/auth/execution calls.
+    classifierSpy.mockClear();
+    executeSpy.mockClear();
+    authSpy.mockClear();
+
+    // 2. Changing externalActorRef invalidates verification.
+    const actorTamper = await gw.processRawEvent(
+      { rawBodyText, headers: signMeta("nonce-meta-2"), ...metaBase, externalActorRef: "sub_admin_spoof" },
+      { tokenOrRef: "valid" }
+    );
+    expect(actorTamper.status).toBe("denied");
+    if (actorTamper.status === "denied") {
+      expect(actorTamper.reason).toBe("invalid_channel_signature");
+    }
+
+    // 3. Changing installationRef invalidates verification.
+    const instTamper = await gw.processRawEvent(
+      { rawBodyText, headers: signMeta("nonce-meta-3"), ...metaBase, installationRef: "inst_other_tenant" },
+      { tokenOrRef: "valid" }
+    );
+    expect(instTamper.status).toBe("denied");
+    if (instTamper.status === "denied") {
+      expect(instTamper.reason).toBe("invalid_channel_signature");
+    }
+
+    // 4. Changing requestId cannot reuse existing signature evidence.
+    const reqTamper = await gw.processRawEvent(
+      { rawBodyText, headers: signMeta("nonce-meta-4"), ...metaBase, requestId: "req-meta-other" },
+      { tokenOrRef: "valid" }
+    );
+    expect(reqTamper.status).toBe("denied");
+    if (reqTamper.status === "denied") {
+      expect(reqTamper.reason).toBe("invalid_channel_signature");
+    }
+
+    // 5. Changing correlationId cannot reuse existing signature evidence.
+    const corrTamper = await gw.processRawEvent(
+      { rawBodyText, headers: signMeta("nonce-meta-5"), ...metaBase, correlationId: "corr-meta-other" },
+      { tokenOrRef: "valid" }
+    );
+    expect(corrTamper.status).toBe("denied");
+    if (corrTamper.status === "denied") {
+      expect(corrTamper.reason).toBe("invalid_channel_signature");
+    }
+
+    // 6. Changing attachment references in wire payload invalidates verification; unsigned top-level attachmentRefs is also blocked.
+    const attTamper = await gw.processRawEvent(
+      {
+        rawBodyText: JSON.stringify({ text: "Find travel policy", attachmentRefs: ["att-100", "att-evil"] }),
+        headers: signMeta("nonce-meta-6"),
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(attTamper.status).toBe("denied");
+    if (attTamper.status === "denied") {
+      expect(attTamper.reason).toBe("invalid_channel_signature");
+    }
+    const topLevelAttSpoof = await gw.processRawEvent(
+      {
+        rawBodyText,
+        headers: signMeta("nonce-meta-6b"),
+        ...metaBase,
+        attachmentRefs: ["att-evil"],
+      } as unknown as Parameters<typeof gw.processRawEvent>[0],
+      { tokenOrRef: "valid" }
+    );
+    expect(topLevelAttSpoof.status).toBe("denied");
+    if (topLevelAttSpoof.status === "denied") {
+      expect(topLevelAttSpoof.reason).toBe("unsigned_raw_event_metadata");
+    }
+
+    // 7. Changing channel identity is rejected before identity/classifier/execution.
+    const channelTamper = await gw.processRawEvent(
+      {
+        channel: "slack",
+        rawBodyText,
+        headers: signMeta("nonce-meta-7"),
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(channelTamper.status).toBe("denied");
+    if (channelTamper.status === "denied") {
+      expect(channelTamper.reason).toBe("channel_mismatch");
+    }
+
+    // 8. Changing normalized text invalidates verification.
+    const textTamper = await gw.processRawEvent(
+      {
+        rawBodyText: JSON.stringify({ text: "Approve invoice payment", attachmentRefs: ["att-100"] }),
+        headers: signMeta("nonce-meta-8"),
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(textTamper.status).toBe("denied");
+    if (textTamper.status === "denied") {
+      expect(textTamper.reason).toBe("invalid_channel_signature");
+    }
+
+    // 9. Reusing evidence across requests is rejected cleanly (both replay and raw-body evidence substitution).
+    const replayReuse = await gw.processRawEvent(
+      {
+        rawBodyText,
+        headers: signMeta("nonce-meta-valid"),
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(replayReuse.status).toBe("denied");
+    if (replayReuse.status === "denied") {
+      expect(replayReuse.reason).toBe("channel_replay_detected");
+    }
+    const crossEvidenceSwap = await hmacVerifier.verify({
+      channelId: "web",
+      requestId: "req-meta-1",
+      correlationId: "corr-meta-1",
+      rawEvent: { rawBodyText: JSON.stringify({ text: "Different text" }), ...metaBase },
+      evidence: { rawBodyText, headers: signMeta("nonce-meta-9") },
+    });
+    expect(crossEvidenceSwap.verified).toBe(false);
+    expect(crossEvidenceSwap.reasonCode).toBe("signed_body_mismatch");
+
+    // 10. Body-only signature tacked onto unsigned caller metadata is rejected!
+    const bodyOnlyHeaders = createWebChannelSignatureHeaders({
+      secret,
+      channelId: "web",
+      rawBodyText,
+      timestampMs: nowMs,
+      nonce: "nonce-meta-v1-upgrade",
+    });
+    const unsignedMetaSmuggle = await gw.processRawEvent(
+      {
+        rawBodyText,
+        headers: bodyOnlyHeaders,
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(unsignedMetaSmuggle.status).toBe("denied");
+    if (unsignedMetaSmuggle.status === "denied") {
+      expect(unsignedMetaSmuggle.reason).toBe("invalid_channel_signature");
+    }
+
+    // 11. Mismatch between signed rawBodyText and supplied body is rejected BEFORE execution.
+    const bodyMismatch = await gw.processRawEvent(
+      {
+        rawBodyText,
+        body: { text: "Hijacked parsed object", attachmentRefs: ["att-100"] },
+        headers: signMeta("nonce-meta-10"),
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(bodyMismatch.status).toBe("denied");
+    if (bodyMismatch.status === "denied") {
+      expect(bodyMismatch.reason).toBe("signed_body_mismatch");
+    }
+
+    // 12. Missing mandatory identity metadata fails closed when requireIdentityMetadata is enabled.
+    const missingMeta = await gw.processRawEvent(
+      {
+        rawBodyText,
+        headers: createWebChannelSignatureHeaders({
+          secret,
+          channelId: "web",
+          rawBodyText,
+          timestampMs: nowMs,
+          nonce: "nonce-meta-11",
+        }),
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(missingMeta.status).toBe("denied");
+    if (missingMeta.status === "denied") {
+      expect(missingMeta.reason).toBe("missing_channel_identity_metadata");
+    }
+
+    // 13. Server-derived web adapter mode ignores caller omission of metadata and proves zero tampering on server IDs,
+    //     while malformed inputs, duplicate array headers, accessor objects, and revoked Proxies fail closed.
+    const serverAdapter = new WebChannelAdapter({ channelId: "web", verifier: hmacVerifier });
+    const serverGw = makeStrictGateway(serverAdapter);
+    const serverDerivedOk = await serverGw.processRawEvent(
+      {
+        rawBodyText,
+        headers: createWebChannelSignatureHeaders({
+          secret,
+          channelId: "web",
+          rawBodyText,
+          timestampMs: nowMs,
+          nonce: "nonce-server-ok",
+        }),
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(serverDerivedOk.status).toBe("accepted");
+    expect(executeSpy).toHaveBeenCalledTimes(1);
+    classifierSpy.mockClear();
+    executeSpy.mockClear();
+    authSpy.mockClear();
+
+    const arrayHdrRes = await gw.processRawEvent(
+      {
+        rawBodyText,
+        headers: {
+          ...signMeta("nonce-arr"),
+          "x-niop-request-id": ["req-meta-1", "req-meta-2"],
+        },
+        ...metaBase,
+      },
+      { tokenOrRef: "valid" }
+    );
+    expect(arrayHdrRes.status).toBe("denied");
+    if (arrayHdrRes.status === "denied") {
+      expect(arrayHdrRes.reason).toBe("invalid_channel_headers");
+    }
+
+    const revRaw = Proxy.revocable({ rawBodyText, headers: {} }, {});
+    revRaw.revoke();
+    const revOut = await gw.processRawEvent(
+      revRaw.proxy as unknown as Parameters<typeof gw.processRawEvent>[0],
+      { tokenOrRef: "valid" }
+    );
+    expect(revOut.status).toBe("denied");
+    if (revOut.status === "denied") {
+      expect(revOut.reason).toBe("uninspectable_payload");
+    }
+
+    const accessorRaw = Object.defineProperty(
+      { rawBodyText, headers: signMeta("nonce-acc") },
+      "externalActorRef",
+      {
+        enumerable: true,
+        get() {
+          throw new Error("boom_getter");
+        },
+      }
+    );
+    const accOut = await gw.processRawEvent(
+      accessorRaw as unknown as Parameters<typeof gw.processRawEvent>[0],
+      { tokenOrRef: "valid" }
+    );
+    expect(accOut.status).toBe("denied");
+    if (accOut.status === "denied") {
+      expect(accOut.reason).toBe("accessor_property_forbidden");
+    }
+
+    // All denied cases invoked 0 auth, 0 classifier, and 0 execution calls!
+    expect(authSpy).not.toHaveBeenCalled();
+    expect(classifierSpy).not.toHaveBeenCalled();
+    expect(executeSpy).not.toHaveBeenCalled();
+  });
+
+  it("requires explicit exact tenant ownership confirmation for every resolved and fixed resource (Final Cycle 2 Finding B)", async () => {
+    const buildResourceRegistry = (fixed?: { resourceId?: string; resourceTenantId?: string }) =>
+      new InMemoryCapabilityDefinitionRegistry([
+        {
+          capability: "knowledge.query",
+          moduleId: "knowledge-assistant",
+          workflowId: "wf_knowledge_query",
+          agentId: "agent_knowledge",
+          requiredPermissions: ["knowledge.read"],
+          requiredIntegrations: [],
+          resourceType: "knowledge_base",
+          ...(fixed?.resourceId !== undefined ? { resourceId: fixed.resourceId } : {}),
+          ...(fixed?.resourceTenantId !== undefined ? { resourceTenantId: fixed.resourceTenantId } : {}),
+          riskLevel: "read",
+        },
+        {
+          capability: "helpdesk.create",
+          moduleId: "it-helpdesk",
+          workflowId: "wf_helpdesk_create",
+          agentId: "agent_helpdesk",
+          requiredPermissions: ["helpdesk.ticket.create"],
+          requiredIntegrations: ["itsm-connector"],
+          resourceType: "helpdesk_ticket",
+          riskLevel: "reversible_write",
+        },
+      ]);
+
+    const runCheck = async (opts: {
+      fixed?: { resourceId?: string; resourceTenantId?: string };
+      capabilities?: Array<{ moduleId: string; capability: string; resourceId?: string }>;
+      resolver?: TenantResourceResolverPort;
+    }) => {
+      const fx = createGatewayFixture({
+        capabilityRegistry: buildResourceRegistry(opts.fixed),
+        tenantResourceResolver: opts.resolver,
+        intent: {
+          intentId: "res_ownership_test",
+          confidence: 0.99,
+          capabilities: opts.capabilities ?? [{ moduleId: "knowledge-assistant", capability: "knowledge.query" }],
+        },
+      });
+      const out = await fx.gateway.processRawEvent({ body: { text: "resource check" } }, { tokenOrRef: "tok" });
+      return { out, spies: fx.spies };
+    };
+
+    // 1. Correct fixed resourceId with exact matching resourceTenantId + resolver confirmation succeeds.
+    const okFixed = await runCheck({
+      fixed: { resourceId: "kb_alpha_1", resourceTenantId: "org_alpha" },
+      resolver: {
+        async resolveResource() {
+          return { allowed: true, resourceId: "kb_alpha_1", resourceTenantId: "org_alpha" };
+        },
+      },
+    });
+    expect(okFixed.out.status).toBe("accepted");
+    expect(okFixed.spies.execute).toHaveBeenCalledTimes(1);
+
+    // 2. Missing resourceTenantId from resolver is denied with 0 authorization/execution.
+    const missingTenant = await runCheck({
+      capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_1" }],
+      resolver: {
+        async resolveResource() {
+          return { allowed: true, resourceId: "tkt_1" } as unknown as {
+            allowed: true;
+            resourceId: string;
+            resourceTenantId?: string;
+          };
+        },
+      },
+    });
+    expect(missingTenant.out.status).toBe("denied");
+    if (missingTenant.out.status === "denied") {
+      expect(missingTenant.out.reason).toBe("missing_resource_tenant_ownership");
+    }
+    expect(missingTenant.spies.authorize).not.toHaveBeenCalled();
+    expect(missingTenant.spies.execute).not.toHaveBeenCalled();
+
+    // 3. Empty resourceTenantId ("", "   ") is denied.
+    for (const emptyVal of ["", "   "]) {
+      const emptyRes = await runCheck({
+        capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_1" }],
+        resolver: {
+          async resolveResource() {
+            return { allowed: true, resourceId: "tkt_1", resourceTenantId: emptyVal };
+          },
+        },
+      });
+      expect(emptyRes.out.status).toBe("denied");
+      if (emptyRes.out.status === "denied") {
+        expect(emptyRes.out.reason).toBe("invalid_resource_tenant_ownership");
+      }
+      expect(emptyRes.spies.execute).not.toHaveBeenCalled();
+    }
+
+    // 4. Malformed resourceTenantId (whitespace padding / path traversal) is denied even if trimmed value matches.
+    for (const badTenant of [" org_alpha ", "../org_alpha", "org alpha"]) {
+      const malformedRes = await runCheck({
+        capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_1" }],
+        resolver: {
+          async resolveResource() {
+            return { allowed: true, resourceId: "tkt_1", resourceTenantId: badTenant };
+          },
+        },
+      });
+      expect(malformedRes.out.status).toBe("denied");
+      if (malformedRes.out.status === "denied") {
+        expect(malformedRes.out.reason).toBe("invalid_resource_tenant_ownership");
+      }
+      expect(malformedRes.spies.execute).not.toHaveBeenCalled();
+    }
+
+    // 5. Cross-tenant resourceTenantId (even with allowed: true!) is denied.
+    const crossTenant = await runCheck({
+      capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "org_alpha_prefixed_tkt" }],
+      resolver: {
+        async resolveResource() {
+          return { allowed: true, resourceId: "org_alpha_prefixed_tkt", resourceTenantId: "org_beta" };
+        },
+      },
+    });
+    expect(crossTenant.out.status).toBe("denied");
+    if (crossTenant.out.status === "denied") {
+      expect(crossTenant.out.reason).toBe("cross_tenant_resource_denied");
+    }
+    expect(crossTenant.spies.execute).not.toHaveBeenCalled();
+
+    // 6. Fixed resource definition missing ownership metadata AND without resolver is denied.
+    const fixedMissingOwner = await runCheck({
+      fixed: { resourceId: "kb_unowned" },
+    });
+    expect(fixedMissingOwner.out.status).toBe("denied");
+    if (fixedMissingOwner.out.status === "denied") {
+      expect(fixedMissingOwner.out.reason).toBe("missing_resource_tenant_ownership");
+    }
+    expect(fixedMissingOwner.spies.execute).not.toHaveBeenCalled();
+
+    // 7. Resolver returning missing ownership on a fixed resource definition is denied.
+    const fixedResolverNoOwner = await runCheck({
+      fixed: { resourceId: "kb_1" },
+      resolver: {
+        async resolveResource() {
+          return { allowed: true, resourceId: "kb_1" };
+        },
+      },
+    });
+    expect(fixedResolverNoOwner.out.status).toBe("denied");
+    if (fixedResolverNoOwner.out.status === "denied") {
+      expect(fixedResolverNoOwner.out.reason).toBe("missing_resource_tenant_ownership");
+    }
+    expect(fixedResolverNoOwner.spies.execute).not.toHaveBeenCalled();
+
+    // 8. Resolver returning another tenant's resource OR missing/ambiguous resourceId is denied.
+    const ambiguousResolver = await runCheck({
+      capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_ambig" }],
+      resolver: {
+        async resolveResource() {
+          return {
+            allowed: true,
+            resourceId: "tkt_1",
+            resourceTenantId: "org_alpha",
+            ambiguous: true,
+          } as unknown as { allowed: true; resourceId: string; resourceTenantId: string };
+        },
+      },
+    });
+    expect(ambiguousResolver.out.status).toBe("denied");
+    if (ambiguousResolver.out.status === "denied") {
+      expect(ambiguousResolver.out.reason).toBe("ambiguous_resource_resolution");
+    }
+    expect(ambiguousResolver.spies.execute).not.toHaveBeenCalled();
+
+    // 9. Resolver throwing an exception is denied cleanly with 0 execution.
+    const throwingResolver = await runCheck({
+      capabilities: [{ moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_boom" }],
+      resolver: {
+        async resolveResource() {
+          throw new Error("internal_resolver_db_failure");
+        },
+      },
+    });
+    expect(throwingResolver.out.status).toBe("denied");
+    if (throwingResolver.out.status === "denied") {
+      expect(throwingResolver.out.reason).toBe("resource_resolution_failed");
+    }
+    expect(throwingResolver.spies.execute).not.toHaveBeenCalled();
+
+    // 10. Multi-capability request where capability 1 owns a valid resource and capability 2 lacks tenant ownership -> ENTIRE request denied!
+    const multiCapUnowned = await runCheck({
+      fixed: { resourceId: "kb_alpha_1", resourceTenantId: "org_alpha" },
+      capabilities: [
+        { moduleId: "knowledge-assistant", capability: "knowledge.query" },
+        { moduleId: "it-helpdesk", capability: "helpdesk.create", resourceId: "tkt_missing_owner" },
+      ],
+      resolver: {
+        async resolveResource({ proposedResourceId }) {
+          if (proposedResourceId === "kb_alpha_1") {
+            return { allowed: true, resourceId: "kb_alpha_1", resourceTenantId: "org_alpha" };
+          }
+          // Missing resourceTenantId on second capability!
+          return { allowed: true, resourceId: "tkt_missing_owner" };
+        },
+      },
+    });
+    expect(multiCapUnowned.out.status).toBe("denied");
+    if (multiCapUnowned.out.status === "denied") {
+      expect(multiCapUnowned.out.reason).toBe("missing_resource_tenant_ownership");
+    }
+    expect(multiCapUnowned.spies.authorize).not.toHaveBeenCalled();
+    expect(multiCapUnowned.spies.execute).not.toHaveBeenCalled();
+
+    // 11. Classifier-supplied resource hint on a fixed capability cannot bypass fixed trusted ownership.
+    const classifierOverrideAttempt = await runCheck({
+      fixed: { resourceId: "kb_alpha_1", resourceTenantId: "org_alpha" },
+      capabilities: [
+        { moduleId: "knowledge-assistant", capability: "knowledge.query", resourceId: "kb_other_tenant" },
+      ],
+      resolver: {
+        async resolveResource() {
+          return { allowed: true, resourceId: "kb_other_tenant", resourceTenantId: "org_alpha" };
+        },
+      },
+    });
+    expect(classifierOverrideAttempt.out.status).toBe("denied");
+    if (classifierOverrideAttempt.out.status === "denied") {
+      expect(classifierOverrideAttempt.out.reason).toBe("classifier_resource_mismatch");
+    }
+    expect(classifierOverrideAttempt.spies.execute).not.toHaveBeenCalled();
   });
 });

@@ -6,6 +6,12 @@
 import type { StorageCapabilities } from "./repository-ports.js";
 
 export * from "./repository-ports.js";
+export * from "./storage-errors.js";
+export * from "./capabilities.js";
+export * from "./storage-contracts.js";
+export * from "./in-memory-idempotency.js";
+export * from "./in-memory-storage.js";
+export * from "./background-execution.js";
 
 export interface KeyValueStore {
   readonly capabilities: StorageCapabilities;

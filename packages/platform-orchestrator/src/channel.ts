@@ -41,6 +41,7 @@ export interface ChannelBoundaryVerifierPort {
 }
 
 export interface RawWebChannelEvent {
+  readonly channel?: string;
   readonly body?: unknown;
   readonly rawBodyText?: string;
   readonly headers?: Readonly<Record<string, string | readonly string[] | undefined>>;
@@ -54,6 +55,7 @@ export interface RawWebChannelEvent {
 export interface WebChannelAdapterOptions {
   readonly channelId?: string;
   readonly verifier: ChannelBoundaryVerifierPort;
+  readonly requireIdentityMetadata?: boolean;
   readonly maxTextLength?: number;
   readonly maxAttachmentRefs?: number;
   readonly nowProvider?: () => string;
@@ -163,12 +165,38 @@ export function canonicalizeRequestEnvelope(envelope: RequestEnvelope): string {
   ]);
 }
 
+export function canonicalizeRawWebEventPayload(input: {
+  readonly channelId: string;
+  readonly rawBodyText: string;
+  readonly requestId?: string;
+  readonly correlationId?: string;
+  readonly externalActorRef?: string;
+  readonly installationRef?: string;
+  readonly receivedAt?: string;
+}): string {
+  return JSON.stringify([
+    "niop-raw-v2",
+    input.channelId,
+    input.requestId ?? null,
+    input.correlationId ?? null,
+    input.externalActorRef ?? null,
+    input.installationRef ?? null,
+    input.receivedAt ?? null,
+    input.rawBodyText,
+  ]);
+}
+
 export function createWebChannelSignatureHeaders(input: {
   readonly secret: string;
   readonly channelId?: string;
   readonly rawBodyText: string;
   readonly timestampMs?: number;
   readonly nonce?: string;
+  readonly requestId?: string;
+  readonly correlationId?: string;
+  readonly externalActorRef?: string;
+  readonly installationRef?: string;
+  readonly receivedAt?: string;
 }): Readonly<Record<string, string>> {
   const secret = input.secret.trim();
   if (!secret) {
@@ -177,7 +205,28 @@ export function createWebChannelSignatureHeaders(input: {
   const channelId = (input.channelId ?? "web").trim() || "web";
   const timestamp = String(input.timestampMs ?? Date.now());
   const nonce = (input.nonce ?? crypto.randomUUID()).trim();
-  const payload = `${channelId}:${timestamp}:${nonce}:${input.rawBodyText}`;
+  const hasMetadata =
+    input.requestId !== undefined ||
+    input.correlationId !== undefined ||
+    input.externalActorRef !== undefined ||
+    input.installationRef !== undefined ||
+    input.receivedAt !== undefined;
+  const boundPayload = hasMetadata
+    ? canonicalizeRawWebEventPayload({
+        channelId,
+        rawBodyText: input.rawBodyText,
+        ...(input.requestId !== undefined ? { requestId: input.requestId.trim() } : {}),
+        ...(input.correlationId !== undefined ? { correlationId: input.correlationId.trim() } : {}),
+        ...(input.externalActorRef !== undefined
+          ? { externalActorRef: input.externalActorRef.trim() }
+          : {}),
+        ...(input.installationRef !== undefined
+          ? { installationRef: input.installationRef.trim() }
+          : {}),
+        ...(input.receivedAt !== undefined ? { receivedAt: input.receivedAt.trim() } : {}),
+      })
+    : input.rawBodyText;
+  const payload = `${channelId}:${timestamp}:${nonce}:${boundPayload}`;
   const signature = crypto.createHmac("sha256", secret).update(payload, "utf8").digest("hex");
   return Object.freeze({
     "x-niop-channel-timestamp": timestamp,
@@ -210,16 +259,58 @@ export function createNormalizedEnvelopeSignatureHeaders(input: {
   });
 }
 
-function readSingleHeaderValue(
+type HeaderReadResult =
+  | { readonly kind: "absent" }
+  | { readonly kind: "present"; readonly value: string }
+  | { readonly kind: "invalid" };
+
+function readStrictHeaderValue(
   headers: Readonly<Record<string, unknown>>,
   headerName: string
-): string | undefined {
-  const val = headers[headerName];
-  if (typeof val === "string") {
-    const trimmed = val.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
+): HeaderReadResult {
+  if (!Object.prototype.hasOwnProperty.call(headers, headerName)) {
+    return { kind: "absent" };
   }
-  return undefined;
+  const val = headers[headerName];
+  if (val === undefined) {
+    return { kind: "absent" };
+  }
+  if (typeof val !== "string") {
+    return { kind: "invalid" };
+  }
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? { kind: "present", value: trimmed } : { kind: "invalid" };
+}
+
+function resolveBoundMetadataField(
+  eventRecord: Readonly<Record<string, unknown>> | undefined,
+  headersRecord: Readonly<Record<string, unknown>>,
+  eventField: string,
+  headerName: string,
+  maxLength = DEFAULT_MAX_REF_LENGTH
+): { readonly ok: true; readonly value?: string } | { readonly ok: false; readonly reasonCode: string } {
+  let evValue: string | undefined;
+  if (eventRecord && Object.prototype.hasOwnProperty.call(eventRecord, eventField)) {
+    const raw = eventRecord[eventField];
+    if (raw !== undefined) {
+      if (!isNonEmptyTrimmedString(raw, maxLength)) {
+        return { ok: false, reasonCode: "invalid_channel_metadata" };
+      }
+      evValue = raw.trim();
+    }
+  }
+  const hdrRes = readStrictHeaderValue(headersRecord, headerName);
+  if (hdrRes.kind === "invalid") {
+    return { ok: false, reasonCode: "invalid_channel_headers" };
+  }
+  const hdrValue = hdrRes.kind === "present" ? hdrRes.value : undefined;
+  if (hdrValue !== undefined && hdrValue.length > maxLength) {
+    return { ok: false, reasonCode: "invalid_channel_metadata" };
+  }
+  if (evValue !== undefined && hdrValue !== undefined && evValue !== hdrValue) {
+    return { ok: false, reasonCode: "channel_evidence_identity_mismatch" };
+  }
+  return { ok: true, value: evValue ?? hdrValue };
 }
 
 /**
@@ -337,69 +428,222 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
           eventId: input.requestId,
         });
       }
-      const headerReqId = readSingleHeaderValue(headersRecord, "x-niop-request-id");
-      const headerCorrId = readSingleHeaderValue(headersRecord, "x-niop-correlation-id");
-      if (
-        (headerReqId !== undefined && headerReqId !== env.requestId) ||
-        (headerCorrId !== undefined && headerCorrId !== env.correlationId)
-      ) {
-        return Object.freeze({
-          verified: false,
-          reasonCode: "channel_evidence_identity_mismatch",
-          eventId: input.requestId,
-        });
+      const envHeaderChecks: Array<[string, string | undefined]> = [
+        ["x-niop-request-id", env.requestId],
+        ["x-niop-correlation-id", env.correlationId],
+        ["x-niop-external-actor-ref", env.externalActorRef],
+        ["x-niop-installation-ref", env.installationRef],
+        ["x-niop-received-at", env.receivedAt],
+      ];
+      for (const [hdrName, expectedVal] of envHeaderChecks) {
+        const hdrRes = readStrictHeaderValue(headersRecord, hdrName);
+        if (hdrRes.kind === "invalid") {
+          return Object.freeze({
+            verified: false,
+            reasonCode: "invalid_channel_headers",
+            eventId: input.requestId,
+          });
+        }
+        if (hdrRes.kind === "present" && hdrRes.value !== expectedVal) {
+          return Object.freeze({
+            verified: false,
+            reasonCode: "channel_evidence_identity_mismatch",
+            eventId: input.requestId,
+          });
+        }
       }
 
       payloadText = canonicalizeRequestEnvelope(env);
-    } else if (input.evidence !== undefined) {
-      const evInspect = inspectPlainOwnRecord(input.evidence);
-      if (!evInspect.ok) {
-        return Object.freeze({
-          verified: false,
-          reasonCode: evInspect.reasonCode,
-          eventId: input.requestId,
-        });
-      }
-      if (evInspect.values.headers !== undefined) {
-        const hdrInspect = inspectPlainOwnRecord(evInspect.values.headers);
-        if (!hdrInspect.ok) {
-          return Object.freeze({
-            verified: false,
-            reasonCode: hdrInspect.reasonCode,
-            eventId: input.requestId,
-          });
-        }
-        headersRecord = hdrInspect.values;
-      } else {
-        headersRecord = evInspect.values;
-      }
-      if (typeof evInspect.values.rawBodyText === "string") {
-        payloadText = evInspect.values.rawBodyText;
-      }
     } else {
-      const rawInspect = inspectPlainOwnRecord(input.rawEvent);
-      if (!rawInspect.ok) {
-        return Object.freeze({
-          verified: false,
-          reasonCode: rawInspect.reasonCode,
-          eventId: input.requestId,
-        });
-      }
-      if (rawInspect.values.headers !== undefined) {
-        const hdrInspect = inspectPlainOwnRecord(rawInspect.values.headers);
-        if (!hdrInspect.ok) {
+      let rawEventRecord: Readonly<Record<string, unknown>> | undefined;
+      if (input.rawEvent !== undefined) {
+        const rawInspect = inspectPlainOwnRecord(input.rawEvent);
+        if (!rawInspect.ok) {
           return Object.freeze({
             verified: false,
-            reasonCode: hdrInspect.reasonCode,
+            reasonCode: rawInspect.reasonCode,
             eventId: input.requestId,
           });
         }
-        headersRecord = hdrInspect.values;
+        rawEventRecord = rawInspect.values;
+        if (
+          rawEventRecord.channel !== undefined &&
+          rawEventRecord.channel !== this.channelId
+        ) {
+          return Object.freeze({
+            verified: false,
+            reasonCode: "channel_mismatch",
+            eventId: input.requestId,
+          });
+        }
       }
-      if (typeof rawInspect.values.rawBodyText === "string") {
-        payloadText = rawInspect.values.rawBodyText;
-      } else if (rawInspect.values.body !== undefined) {
-        payloadText = canonicalJsonStringify(rawInspect.values.body);
+
+      let rawBodyText: string | undefined;
+      if (input.evidence !== undefined) {
+        const evInspect = inspectPlainOwnRecord(input.evidence);
+        if (!evInspect.ok) {
+          return Object.freeze({
+            verified: false,
+            reasonCode: evInspect.reasonCode,
+            eventId: input.requestId,
+          });
+        }
+        if (evInspect.values.headers !== undefined) {
+          const hdrInspect = inspectPlainOwnRecord(evInspect.values.headers);
+          if (!hdrInspect.ok) {
+            return Object.freeze({
+              verified: false,
+              reasonCode: hdrInspect.reasonCode,
+              eventId: input.requestId,
+            });
+          }
+          headersRecord = hdrInspect.values;
+        } else {
+          headersRecord = evInspect.values;
+        }
+        if (typeof evInspect.values.rawBodyText === "string") {
+          rawBodyText = evInspect.values.rawBodyText;
+        } else if (evInspect.values.rawBodyText !== undefined) {
+          return Object.freeze({
+            verified: false,
+            reasonCode: "invalid_raw_body",
+            eventId: input.requestId,
+          });
+        }
+      }
+
+      if (rawEventRecord) {
+        if (!headersRecord && rawEventRecord.headers !== undefined) {
+          const hdrInspect = inspectPlainOwnRecord(rawEventRecord.headers);
+          if (!hdrInspect.ok) {
+            return Object.freeze({
+              verified: false,
+              reasonCode: hdrInspect.reasonCode,
+              eventId: input.requestId,
+            });
+          }
+          headersRecord = hdrInspect.values;
+        }
+        if (rawEventRecord.rawBodyText !== undefined) {
+          if (typeof rawEventRecord.rawBodyText !== "string") {
+            return Object.freeze({
+              verified: false,
+              reasonCode: "invalid_raw_body",
+              eventId: input.requestId,
+            });
+          }
+          if (rawBodyText !== undefined && rawBodyText !== rawEventRecord.rawBodyText) {
+            return Object.freeze({
+              verified: false,
+              reasonCode: "signed_body_mismatch",
+              eventId: input.requestId,
+            });
+          }
+          rawBodyText = rawEventRecord.rawBodyText;
+        } else if (rawEventRecord.body !== undefined) {
+          const bodyCanon = canonicalJsonStringify(rawEventRecord.body);
+          if (bodyCanon === undefined) {
+            return Object.freeze({
+              verified: false,
+              reasonCode: "invalid_payload_object",
+              eventId: input.requestId,
+            });
+          }
+          if (rawBodyText !== undefined) {
+            try {
+              const parsedEvRaw = JSON.parse(rawBodyText || "{}");
+              if (canonicalJsonStringify(parsedEvRaw) !== bodyCanon) {
+                return Object.freeze({
+                  verified: false,
+                  reasonCode: "signed_body_mismatch",
+                  eventId: input.requestId,
+                });
+              }
+            } catch {
+              return Object.freeze({
+                verified: false,
+                reasonCode: "signed_body_mismatch",
+                eventId: input.requestId,
+              });
+            }
+          } else {
+            rawBodyText = bodyCanon;
+          }
+        }
+      }
+
+      if (headersRecord && rawBodyText !== undefined) {
+        const reqMeta = resolveBoundMetadataField(rawEventRecord, headersRecord, "requestId", "x-niop-request-id");
+        if (!reqMeta.ok) {
+          return Object.freeze({ verified: false, reasonCode: reqMeta.reasonCode, eventId: input.requestId });
+        }
+        const corrMeta = resolveBoundMetadataField(
+          rawEventRecord,
+          headersRecord,
+          "correlationId",
+          "x-niop-correlation-id"
+        );
+        if (!corrMeta.ok) {
+          return Object.freeze({ verified: false, reasonCode: corrMeta.reasonCode, eventId: input.requestId });
+        }
+        const actorMeta = resolveBoundMetadataField(
+          rawEventRecord,
+          headersRecord,
+          "externalActorRef",
+          "x-niop-external-actor-ref"
+        );
+        if (!actorMeta.ok) {
+          return Object.freeze({ verified: false, reasonCode: actorMeta.reasonCode, eventId: input.requestId });
+        }
+        const instMeta = resolveBoundMetadataField(
+          rawEventRecord,
+          headersRecord,
+          "installationRef",
+          "x-niop-installation-ref"
+        );
+        if (!instMeta.ok) {
+          return Object.freeze({ verified: false, reasonCode: instMeta.reasonCode, eventId: input.requestId });
+        }
+        const recvMeta = resolveBoundMetadataField(
+          rawEventRecord,
+          headersRecord,
+          "receivedAt",
+          "x-niop-received-at",
+          128
+        );
+        if (!recvMeta.ok) {
+          return Object.freeze({ verified: false, reasonCode: recvMeta.reasonCode, eventId: input.requestId });
+        }
+
+        if (
+          (reqMeta.value !== undefined && reqMeta.value !== input.requestId) ||
+          (corrMeta.value !== undefined && corrMeta.value !== input.correlationId)
+        ) {
+          return Object.freeze({
+            verified: false,
+            reasonCode: "channel_evidence_identity_mismatch",
+            eventId: input.requestId,
+          });
+        }
+
+        const hasAnyCallerMetadata =
+          reqMeta.value !== undefined ||
+          corrMeta.value !== undefined ||
+          actorMeta.value !== undefined ||
+          instMeta.value !== undefined ||
+          recvMeta.value !== undefined;
+
+        payloadText = hasAnyCallerMetadata
+          ? canonicalizeRawWebEventPayload({
+              channelId: this.channelId,
+              rawBodyText,
+              ...(reqMeta.value !== undefined ? { requestId: reqMeta.value } : {}),
+              ...(corrMeta.value !== undefined ? { correlationId: corrMeta.value } : {}),
+              ...(actorMeta.value !== undefined ? { externalActorRef: actorMeta.value } : {}),
+              ...(instMeta.value !== undefined ? { installationRef: instMeta.value } : {}),
+              ...(recvMeta.value !== undefined ? { receivedAt: recvMeta.value } : {}),
+            })
+          : rawBodyText;
       }
     }
 
@@ -411,17 +655,29 @@ export class HmacChannelBoundaryVerifier implements ChannelBoundaryVerifierPort 
       });
     }
 
-    const timestampRaw = readSingleHeaderValue(headersRecord, "x-niop-channel-timestamp");
-    const signatureRaw = readSingleHeaderValue(headersRecord, "x-niop-channel-signature");
-    const nonceRaw = readSingleHeaderValue(headersRecord, "x-niop-channel-nonce");
+    const timestampHdr = readStrictHeaderValue(headersRecord, "x-niop-channel-timestamp");
+    const signatureHdr = readStrictHeaderValue(headersRecord, "x-niop-channel-signature");
+    const nonceHdr = readStrictHeaderValue(headersRecord, "x-niop-channel-nonce");
 
-    if (!timestampRaw || !signatureRaw || !nonceRaw) {
+    if (timestampHdr.kind === "invalid" || signatureHdr.kind === "invalid" || nonceHdr.kind === "invalid") {
+      return Object.freeze({
+        verified: false,
+        reasonCode: "invalid_channel_headers",
+        eventId: input.requestId,
+      });
+    }
+
+    if (timestampHdr.kind !== "present" || signatureHdr.kind !== "present" || nonceHdr.kind !== "present") {
       return Object.freeze({
         verified: false,
         reasonCode: "missing_channel_signature",
         eventId: input.requestId,
       });
     }
+
+    const timestampRaw = timestampHdr.value;
+    const signatureRaw = signatureHdr.value;
+    const nonceRaw = nonceHdr.value;
 
     const timestampMs = Number(timestampRaw);
     if (!Number.isFinite(timestampMs)) {
@@ -786,6 +1042,7 @@ export function validateChannelVerificationResult(
 export class WebChannelAdapter implements ChannelAdapterPort<RawWebChannelEvent> {
   readonly channelId: string;
   private readonly verifier?: ChannelBoundaryVerifierPort;
+  private readonly requireIdentityMetadata: boolean;
   private readonly maxTextLength: number;
   private readonly maxAttachmentRefs: number;
   private readonly nowProvider: () => string;
@@ -798,6 +1055,7 @@ export class WebChannelAdapter implements ChannelAdapterPort<RawWebChannelEvent>
     }
     this.channelId = channelId;
     this.verifier = options?.verifier;
+    this.requireIdentityMetadata = options?.requireIdentityMetadata === true;
     this.maxTextLength = options?.maxTextLength ?? DEFAULT_MAX_TEXT_LENGTH;
     this.maxAttachmentRefs = options?.maxAttachmentRefs ?? DEFAULT_MAX_ATTACHMENT_REFS;
     this.nowProvider = options?.nowProvider ?? (() => new Date().toISOString());
@@ -825,15 +1083,144 @@ export class WebChannelAdapter implements ChannelAdapterPort<RawWebChannelEvent>
     }
 
     const ev = eventInspect.values;
-    const requestId = isNonEmptyTrimmedString(ev.requestId, DEFAULT_MAX_REF_LENGTH)
-      ? ev.requestId.trim()
-      : fallbackId;
-    const correlationId = isNonEmptyTrimmedString(ev.correlationId, DEFAULT_MAX_REF_LENGTH)
-      ? ev.correlationId.trim()
-      : requestId;
-    const receivedAt = isNonEmptyTrimmedString(ev.receivedAt, 128)
-      ? ev.receivedAt.trim()
-      : this.nowProvider();
+    if (ev.channel !== undefined && ev.channel !== this.channelId) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "channel_mismatch",
+          eventId: fallbackId,
+        }),
+      };
+    }
+    if (Object.prototype.hasOwnProperty.call(ev, "attachmentRefs") && ev.attachmentRefs !== undefined) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "unsigned_raw_event_metadata",
+          eventId: fallbackId,
+        }),
+      };
+    }
+    if (ev.requestId !== undefined && !isNonEmptyTrimmedString(ev.requestId, DEFAULT_MAX_REF_LENGTH)) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "invalid_request_envelope",
+          eventId: fallbackId,
+        }),
+      };
+    }
+    if (
+      ev.correlationId !== undefined &&
+      !isNonEmptyTrimmedString(ev.correlationId, DEFAULT_MAX_REF_LENGTH)
+    ) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "invalid_request_envelope",
+          eventId: fallbackId,
+        }),
+      };
+    }
+    if (ev.receivedAt !== undefined && !isNonEmptyTrimmedString(ev.receivedAt, 128)) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "invalid_request_envelope",
+          eventId: fallbackId,
+        }),
+      };
+    }
+
+    const requestId =
+      typeof ev.requestId === "string" ? ev.requestId.trim() : fallbackId;
+    const correlationId =
+      typeof ev.correlationId === "string" ? ev.correlationId.trim() : requestId;
+    const receivedAt =
+      typeof ev.receivedAt === "string" ? ev.receivedAt.trim() : this.nowProvider();
+
+    if (
+      ev.externalActorRef !== undefined &&
+      !isNonEmptyTrimmedString(ev.externalActorRef, DEFAULT_MAX_REF_LENGTH)
+    ) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "invalid_channel_identity_metadata",
+          eventId: requestId,
+        }),
+      };
+    }
+    if (
+      ev.installationRef !== undefined &&
+      !isNonEmptyTrimmedString(ev.installationRef, DEFAULT_MAX_REF_LENGTH)
+    ) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "invalid_channel_identity_metadata",
+          eventId: requestId,
+        }),
+      };
+    }
+
+    let headerExternalActorRef: string | undefined;
+    let headerInstallationRef: string | undefined;
+    if (ev.headers !== undefined) {
+      const hdrInspect = inspectPlainOwnRecord(ev.headers);
+      if (!hdrInspect.ok) {
+        return {
+          verification: Object.freeze({
+            verified: false,
+            reasonCode: hdrInspect.reasonCode,
+            eventId: requestId,
+          }),
+        };
+      }
+      const actorHdr = readStrictHeaderValue(hdrInspect.values, "x-niop-external-actor-ref");
+      if (actorHdr.kind === "invalid") {
+        return {
+          verification: Object.freeze({
+            verified: false,
+            reasonCode: "invalid_channel_headers",
+            eventId: requestId,
+          }),
+        };
+      }
+      headerExternalActorRef = actorHdr.kind === "present" ? actorHdr.value : undefined;
+      const instHdr = readStrictHeaderValue(hdrInspect.values, "x-niop-installation-ref");
+      if (instHdr.kind === "invalid") {
+        return {
+          verification: Object.freeze({
+            verified: false,
+            reasonCode: "invalid_channel_headers",
+            eventId: requestId,
+          }),
+        };
+      }
+      headerInstallationRef = instHdr.kind === "present" ? instHdr.value : undefined;
+    }
+
+    const effectiveExternalActorRef =
+      typeof ev.externalActorRef === "string" ? ev.externalActorRef.trim() : headerExternalActorRef;
+    const effectiveInstallationRef =
+      typeof ev.installationRef === "string" ? ev.installationRef.trim() : headerInstallationRef;
+
+    if (
+      this.requireIdentityMetadata &&
+      (!effectiveExternalActorRef ||
+        effectiveExternalActorRef === "unauthenticated" ||
+        !effectiveInstallationRef ||
+        effectiveInstallationRef === "unassigned")
+    ) {
+      return {
+        verification: Object.freeze({
+          verified: false,
+          reasonCode: "missing_channel_identity_metadata",
+          eventId: requestId,
+        }),
+      };
+    }
 
     if (!this.verifier || typeof this.verifier.verify !== "function") {
       return {
@@ -960,12 +1347,8 @@ export class WebChannelAdapter implements ChannelAdapterPort<RawWebChannelEvent>
     const candidateEnvelope: Record<string, unknown> = {
       requestId,
       channel: this.channelId,
-      externalActorRef: isNonEmptyTrimmedString(ev.externalActorRef, DEFAULT_MAX_REF_LENGTH)
-        ? ev.externalActorRef.trim()
-        : "unauthenticated",
-      installationRef: isNonEmptyTrimmedString(ev.installationRef, DEFAULT_MAX_REF_LENGTH)
-        ? ev.installationRef.trim()
-        : "unassigned",
+      externalActorRef: effectiveExternalActorRef ?? "unauthenticated",
+      installationRef: effectiveInstallationRef ?? "unassigned",
       text: body.text,
       receivedAt,
       correlationId,

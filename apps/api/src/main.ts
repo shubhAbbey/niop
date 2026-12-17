@@ -38,6 +38,16 @@ import {
   type RawWebChannelEvent,
   type TenantResourceResolverPort,
 } from "@niop/platform-orchestrator";
+import type {
+  BackgroundTaskExecutorPort,
+  ManagedStorageAdapter,
+} from "@niop/storage-ports";
+import {
+  createNiopApiStorageComposition,
+  type SystemWorkerCompositionOptions,
+  type TaskExecutionAuthorizer,
+  type TrustedServerStorageServices,
+} from "./storage-composition.js";
 import {
   createApiErrorEnvelope,
   type AuditSinkPort,
@@ -94,6 +104,11 @@ export interface NiopApiOptions {
   readonly workflowState?: WorkflowStatePort;
   readonly onExecution?: (context: TenantContext, execution: WorkflowExecution) => void | Promise<void>;
   readonly onGatewayExecute?: (input: GatewayExecutionInput) => Promise<GatewayExecutionOutput>;
+  readonly storageCompositionOptions?: {
+    readonly enforceProductionStorageGuard?: boolean;
+    readonly systemWorkers?: SystemWorkerCompositionOptions;
+    readonly authorizeBackgroundExecution?: TaskExecutionAuthorizer;
+  };
 }
 
 export interface NiopApiApp {
@@ -101,6 +116,10 @@ export interface NiopApiApp {
   readonly handleRequest: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   readonly workflowState: WorkflowStatePort;
   readonly identityMode: string;
+  readonly storage: ManagedStorageAdapter;
+  readonly background: BackgroundTaskExecutorPort;
+  readonly storageServices: TrustedServerStorageServices;
+  readonly shutdown: () => Promise<void>;
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -454,6 +473,15 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
     (useExplicitDevDemoFixtures ? new Set(["org_demo"]) : new Set<string>());
   const authorizationService =
     options.authorizationService ?? buildDefaultAuthorizationService(grants, entitledTenants);
+  const storageComposition = createNiopApiStorageComposition({
+    nodeEnv,
+    enforceProductionStorageGuard: options.storageCompositionOptions?.enforceProductionStorageGuard,
+    tenantContextResolver,
+    authorizationService,
+    auditSink: options.auditSink,
+    authorizeBackgroundExecution: options.storageCompositionOptions?.authorizeBackgroundExecution,
+    systemWorkers: options.storageCompositionOptions?.systemWorkers,
+  });
   const workflowState = options.workflowState ?? new InMemoryWorkflowState();
   const demoBrand: OrganizationBrand = {
     organizationName: "Demo Organization",
@@ -734,14 +762,12 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
         normalizedHeaders[k.toLowerCase()] = v;
       }
 
-      // Pass exact signed wire bytes only; WebChannelAdapter verifies HMAC BEFORE parsing JSON.
+      // Pass exact signed wire bytes and headers only; WebChannelAdapter verifies HMAC BEFORE parsing
+      // JSON and derives server-authoritative requestId, correlationId, and receivedAt.
       const outcome = await gateway.processRawEvent(
         {
           rawBodyText,
           headers: normalizedHeaders,
-          requestId,
-          correlationId: requestId,
-          ...(requestedInstallationRef ? { installationRef: requestedInstallationRef } : {}),
         },
         { credential, requestedInstallationRef }
       );
@@ -813,7 +839,26 @@ export function createNiopApiApp(options: NiopApiOptions = {}): NiopApiApp {
   };
 
   const server = createServer(handleRequest);
-  return { server, handleRequest, workflowState, identityMode };
+  const shutdown = async (): Promise<void> => {
+    await storageComposition.shutdown();
+    await new Promise<void>((resolve) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+    });
+  };
+  return {
+    server,
+    handleRequest,
+    workflowState,
+    identityMode,
+    storage: storageComposition.services.storage,
+    background: storageComposition.services.background,
+    storageServices: storageComposition.services,
+    shutdown,
+  };
 }
 
 function isExecutedDirectly(): boolean {

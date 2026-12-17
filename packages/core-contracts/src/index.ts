@@ -186,6 +186,36 @@ export interface AuthorizationDecision {
   requiresApproval?: boolean;
 }
 
+export interface RevisionFencedAuthorizationDecision extends AuthorizationDecision {
+  readonly authRevision?: number;
+}
+
+export interface SyncAuthorizationFencingOracle {
+  getAuthRevisionSync(): number;
+  hasPendingAuthMutationsSync(): boolean;
+  isDecisionCurrentSync(input: {
+    readonly context: PolicyEvaluationContext;
+    readonly decisionRevision: number;
+  }): { readonly valid: true } | { readonly valid: false; readonly reasonCode: string };
+}
+
+export interface SyncIdentityFencingOracle {
+  getIdentityRevisionSync(actorId?: Identifier): number;
+  getDeactivationGenerationSync(actorId: Identifier): number;
+  hasPendingIdentityMutationsSync(actorId?: Identifier): boolean;
+  verifyAuthoritativeDirectoryBindingSync?(directory: object, resolveLivePrincipalFn: unknown): boolean;
+  verifyLiveIdentitySync(input: {
+    readonly actorId: Identifier;
+    readonly tenantId: Identifier;
+    readonly provisionedSubject?: string;
+    readonly provisionedProvider?: string;
+    readonly provisionedEpoch: number;
+    readonly expectedIdentityRevision: number;
+  }):
+    | { readonly valid: true; readonly principal: Principal; readonly membershipStatus: TenantMembershipStatus }
+    | { readonly valid: false; readonly reasonCode: string };
+}
+
 export interface PolicyEvaluationContext {
   readonly tenantContext: TenantContext;
   readonly action: string;
@@ -259,6 +289,11 @@ export interface PolicyEvaluatorPort {
 
 export interface AuthorizationServicePort {
   authorize(input: PolicyEvaluationContext): Promise<AuthorizationDecision>;
+}
+
+export interface FencedAuthorizationServicePort extends AuthorizationServicePort {
+  authorizeWithRevision?(input: PolicyEvaluationContext): Promise<RevisionFencedAuthorizationDecision>;
+  getSyncFencingOracle?(): SyncAuthorizationFencingOracle;
 }
 
 export type EntitlementStatus =

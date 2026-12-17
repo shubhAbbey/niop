@@ -1,11 +1,13 @@
 import type {
   AuthorizationDecision,
-  AuthorizationServicePort,
   EntitlementServicePort,
+  FencedAuthorizationServicePort,
   Identifier,
   PolicyEvaluationContext,
   PolicyEvaluatorPort,
   PolicyRule,
+  RevisionFencedAuthorizationDecision,
+  SyncAuthorizationFencingOracle,
 } from "@niop/core-contracts";
 import type { RbacDirectoryPort } from "./rbac.js";
 
@@ -120,8 +122,9 @@ function matchesRule(rule: PolicyRule, input: PolicyEvaluationContext): boolean 
  * self-approval, privileged MFA assurance, and risk-level approval defaults.
  */
 export class ContextualPolicyEvaluator implements PolicyEvaluatorPort {
-  private readonly rules: readonly PolicyRule[];
+  private rules: readonly PolicyRule[];
   private readonly exceptionalSelfApprovalPolicies: readonly ExceptionalSelfApprovalPolicy[];
+  private revisionCounter = 0;
 
   constructor(rulesOrOptions: readonly PolicyRule[] | ContextualPolicyEvaluatorOptions = []) {
     if (Array.isArray(rulesOrOptions)) {
@@ -136,7 +139,38 @@ export class ContextualPolicyEvaluator implements PolicyEvaluatorPort {
     }
   }
 
+  get revision(): number {
+    return this.revisionCounter;
+  }
+
+  setRules(rules: readonly PolicyRule[]): number {
+    this.rules = Object.freeze(rules.map((r) => freezePolicyRule(r)));
+    this.revisionCounter += 1;
+    return this.revisionCounter;
+  }
+
+  addRule(rule: PolicyRule): number {
+    const filtered = this.rules.filter((r) => r.id !== rule.id);
+    this.rules = Object.freeze([...filtered, freezePolicyRule(rule)]);
+    this.revisionCounter += 1;
+    return this.revisionCounter;
+  }
+
+  removeRule(ruleId: string): number {
+    this.rules = Object.freeze(this.rules.filter((r) => r.id !== ruleId));
+    this.revisionCounter += 1;
+    return this.revisionCounter;
+  }
+
+  evaluateSync(input: PolicyEvaluationContext): AuthorizationDecision {
+    return this.evaluateCore(input);
+  }
+
   async evaluate(input: PolicyEvaluationContext): Promise<AuthorizationDecision> {
+    return this.evaluateCore(input);
+  }
+
+  private evaluateCore(input: PolicyEvaluationContext): AuthorizationDecision {
     const { tenantContext, resourceTenantId } = input;
     if (!tenantContext.tenantId.trim() || !tenantContext.actorId.trim() || !resourceTenantId.trim()) {
       return {
@@ -276,7 +310,34 @@ export interface RbacAuthorizationServiceOptions {
  * entitlement checks, deny-by-default RBAC/resource scope, and contextual policy
  * / separation-of-duties evaluation strictly separate and fail-closed.
  */
-export class RbacAuthorizationService implements AuthorizationServicePort {
+interface SyncRbacDirectory extends RbacDirectoryPort {
+  readonly revision: number;
+  hasPendingMutationsSync(): boolean;
+  evaluateRbacSync(input: PolicyEvaluationContext, nowMs?: number): AuthorizationDecision;
+}
+
+interface SyncPolicyEvaluator extends PolicyEvaluatorPort {
+  readonly revision: number;
+  evaluateSync(input: PolicyEvaluationContext): AuthorizationDecision;
+}
+
+function isSyncRbacDirectory(candidate: unknown): candidate is SyncRbacDirectory {
+  if (typeof candidate !== "object" || candidate === null) return false;
+  const r = candidate as Partial<SyncRbacDirectory>;
+  return (
+    typeof r.revision === "number" &&
+    typeof r.hasPendingMutationsSync === "function" &&
+    typeof r.evaluateRbacSync === "function"
+  );
+}
+
+function isSyncPolicyEvaluator(candidate: unknown): candidate is SyncPolicyEvaluator {
+  if (typeof candidate !== "object" || candidate === null) return false;
+  const p = candidate as Partial<SyncPolicyEvaluator>;
+  return typeof p.revision === "number" && typeof p.evaluateSync === "function";
+}
+
+export class RbacAuthorizationService implements FencedAuthorizationServicePort {
   private readonly rbac: RbacDirectoryPort;
   private readonly policyEvaluator: PolicyEvaluatorPort;
   private readonly entitlementService?: Pick<EntitlementServicePort, "isEntitled">;
@@ -287,6 +348,80 @@ export class RbacAuthorizationService implements AuthorizationServicePort {
     this.policyEvaluator = options.policyEvaluator ?? new ContextualPolicyEvaluator();
     this.entitlementService = options.entitlementService;
     this.nowProvider = options.nowProvider ?? (() => Date.now());
+  }
+
+  getSyncFencingOracle(): SyncAuthorizationFencingOracle {
+    if (!isSyncRbacDirectory(this.rbac) || !isSyncPolicyEvaluator(this.policyEvaluator)) {
+      throw new Error("authoritative_authorization_fencing_required");
+    }
+    const rbacDir = this.rbac;
+    const policyEval = this.policyEvaluator;
+    const nowFn = this.nowProvider;
+
+    const getRev = (): number => rbacDir.revision + policyEval.revision;
+
+    return {
+      getAuthRevisionSync: getRev,
+      hasPendingAuthMutationsSync: () => rbacDir.hasPendingMutationsSync(),
+      isDecisionCurrentSync: ({ context, decisionRevision }) => {
+        if (rbacDir.hasPendingMutationsSync()) {
+          return { valid: false, reasonCode: "stale_worker_authorization_revoked" };
+        }
+        if (getRev() !== decisionRevision) {
+          return { valid: false, reasonCode: "stale_worker_authorization_revoked" };
+        }
+        const nowMs = nowFn();
+        const rbacDec = rbacDir.evaluateRbacSync(context, nowMs);
+        if (!rbacDec.allowed) {
+          return { valid: false, reasonCode: rbacDec.reasonCode ?? rbacDec.reason ?? "permission_denied" };
+        }
+        const activeRoleIds = rbacDir.getActiveRoleIds(
+          context.tenantContext.tenantId,
+          context.tenantContext.actorId,
+          nowMs
+        );
+        const polDec = policyEval.evaluateSync({
+          ...context,
+          attributes: {
+            ...(context.attributes ?? {}),
+            activeRoleIds,
+          },
+        });
+        if (!polDec.allowed) {
+          return { valid: false, reasonCode: polDec.reason ?? polDec.reasonCode ?? "policy_denied" };
+        }
+        return { valid: true };
+      },
+    };
+  }
+
+  async authorizeWithRevision(input: PolicyEvaluationContext): Promise<RevisionFencedAuthorizationDecision> {
+    const oracle = this.getSyncFencingOracle();
+    const startRev = oracle.getAuthRevisionSync();
+    if (oracle.hasPendingAuthMutationsSync()) {
+      return {
+        allowed: false,
+        reason: "stale_authorization_superseded",
+        reasonCode: "permission_denied",
+        policyIds: [],
+        authRevision: oracle.getAuthRevisionSync(),
+      };
+    }
+    const decision = await this.authorize(input);
+    const endRev = oracle.getAuthRevisionSync();
+    if (endRev !== startRev || oracle.hasPendingAuthMutationsSync()) {
+      return {
+        allowed: false,
+        reason: "stale_authorization_superseded",
+        reasonCode: "permission_denied",
+        policyIds: [],
+        authRevision: endRev,
+      };
+    }
+    return {
+      ...decision,
+      authRevision: startRev,
+    };
   }
 
   async authorize(input: PolicyEvaluationContext): Promise<AuthorizationDecision> {

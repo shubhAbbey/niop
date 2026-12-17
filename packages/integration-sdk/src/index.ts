@@ -59,6 +59,12 @@ export interface IntegrationExecutionEnvelope<TOutput = unknown> {
   readonly output: TOutput;
 }
 
+export interface IntegrationReconcileResult<TOutput = unknown> {
+  readonly status: "applied" | "not_applied" | "unknown";
+  readonly output?: TOutput;
+  readonly reasonCode?: string;
+}
+
 export interface IntegrationAdapter {
   readonly providerId: string;
   readonly adapterVersion?: string;
@@ -74,6 +80,11 @@ export interface IntegrationAdapter {
     context: IntegrationContext,
     idempotencyKey: string
   ): Promise<TOutput>;
+  reconcile?<TOutput = unknown>(
+    capabilityId: string,
+    context: IntegrationContext,
+    idempotencyKey: string
+  ): Promise<IntegrationReconcileResult<TOutput>>;
 }
 
 export interface IntegrationConnection {
@@ -179,3 +190,110 @@ export function redactIntegrationContext(context: IntegrationContext): RedactedI
       : "[REDACTED_SECRET]",
   };
 }
+
+export {
+  InMemoryToolRegistry,
+  InMemoryToolSchemaRegistry,
+  MAX_TOOL_PAYLOAD_BYTES,
+  MAX_TOOL_PAYLOAD_NODES,
+  MAX_TOOL_SCHEMA_DEPTH,
+  MAX_TOOL_TIMEOUT_MS,
+  ToolValidationError,
+  canonicalJsonStringify,
+  clonePlainSafeToolValue,
+  compareToolSemver,
+  computeSha256Hex,
+  deepFreezeToolValue,
+  extractResourceTypeFromToolOrInput,
+  inspectPlainOwnRecord,
+  isValidCanonicalToolId,
+  parseToolSemver,
+  validateAndNormalizeToolDefinition,
+  validateToolPayloadAgainstSchema,
+  type ParsedToolSemver,
+  type SafeRecordInspection,
+  type ToolFieldSchema,
+  type ToolJsonSchema,
+  type ToolJsonSchemaRegistryPort,
+  type ToolRegistryExtendedPort,
+  type ToolSchemaPrimitiveType,
+  type ToolValidationErrorCode,
+  type ValidatedToolDefinition,
+} from "./tool-registry.js";
+
+export {
+  ApprovalServiceError,
+  CoordinatedAuthorizationAuthority,
+  DefaultApprovalPolicyEvaluator,
+  InMemoryApprovalService,
+  buildToolActionBindingPin,
+  buildToolExecutionAuthorizationContext,
+  computeCanonicalToolActionDigest,
+  getOwningAuthorizationConsistency,
+  validateApproverActiveStatusLookup,
+  validateToolExecutionAuthorizationContext,
+  type ApprovalDetailedVerificationInput,
+  type ApprovalErrorCode,
+  type ApprovalExecutionClaimInput,
+  type ApprovalVerificationDetail,
+  type ApprovalVerificationPreflightDetail,
+  type ApproverActiveStatusPort,
+  type ApproverActiveStatusResult,
+  type AtomicClaimCommitResult,
+  type AtomicDispatchHandoffResult,
+  type AuthorityBootstrapHandle,
+  type AuthorityBootstrapSeed,
+  type AuthorityLifecycleState,
+  type AuthorizationConsistencyCapabilities,
+  type AuthorizationConsistencyModel,
+  type AuthorizationConsistencyPort,
+  type CanonicalToolActionDigestInput,
+  type CanonicalToolActionDigestResult,
+  type ClaimAuthorizationAttestation,
+  type ClaimAuthorizationEvaluationRequest,
+  type ClaimAuthorizationPreparationResult,
+  type CoordinatedAuthorizationAuthorityOptions,
+  type CoordinatedPolicyRule,
+  type CreateApprovalRequestInput,
+  type DefaultApprovalPolicyEvaluatorOptions,
+  type ExecutionClaimApprovalServicePort,
+  type ExecutionClaimConsistencyCapabilities,
+  type InMemoryApprovalServiceOptions,
+  type SealedAuthorizationConsistencyToken,
+  type ToolActionBindingSpec,
+  type ToolDispatchAuthorizationRequest,
+  type ToolExecutionAuthorizationContext,
+  type ToolExecutionAuthorizationContextInput,
+  type TrustedApprovalCreatorHandle,
+} from "./approvals.js";
+
+export {
+  HmacWebhookVerifier,
+  InMemoryIntegrationConnectionManager,
+  InMemoryIntegrationRegistry,
+  InMemorySecretProvider,
+  IntegrationConnectionError,
+  MockIntegrationAdapter,
+  type HmacWebhookVerifierOptions,
+  type IntegrationConnectionManagerOptions,
+  type MockIntegrationAdapterOptions,
+} from "./connections.js";
+
+export {
+  SecureToolExecutionBroker,
+  createCompositeCallerContextVerifier,
+  createTrustedBrokerCallerBoundary,
+  createWeakMapCallerContextVerifier,
+  createWorkflowToolBrokerBridge,
+  type CallerContextVerifierPort,
+  type CallerVerificationResult,
+  type ExtendedToolExecutionRequest,
+  type ModuleCapabilityResolution,
+  type ResourceTenantResolution,
+  type SecureToolExecutionBrokerOptions,
+  type ToolResourceResolverPort,
+  type TrustedBrokerCallerBoundary,
+  type WorkflowExecutionLookupPort,
+  type WorkflowExecutionSnapshotForBroker,
+  type WorkflowToolBrokerBridgeOptions,
+} from "./broker.js";

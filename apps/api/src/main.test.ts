@@ -2196,4 +2196,91 @@ describe("M1-06 API Request Gateway, Channel Verification & Multi-Capability Pre
     expect(parsedCrashErr.error.code).toBe("internal_error");
     expect(crashBody).not.toContain("unexpected_top_level_crash_secret");
   });
+
+  it("blocks unsigned x-niop metadata headers and enforces exact resource tenant ownership at the HTTP API boundary (Final Cycle 2)", async () => {
+    const onExecution = vi.fn(async () => {});
+    const capRegistry = new InMemoryCapabilityDefinitionRegistry([
+      {
+        capability: "knowledge.query",
+        moduleId: "knowledge-assistant",
+        workflowId: "knowledge-readonly",
+        agentId: "knowledge-agent",
+        requiredPermissions: ["knowledge.read"],
+        requiredIntegrations: [],
+        resourceType: "knowledge_base",
+        resourceId: "kb_org_demo",
+        riskLevel: "read",
+      },
+    ]);
+
+    // 1. Fixed capability resource lacking resourceTenantId on both registry and resolver returns 403 and 0 execution.
+    const unownedApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      capabilityRegistry: capRegistry,
+      tenantResourceResolver: {
+        async resolveResource() {
+          return { allowed: true, resourceId: "kb_org_demo" };
+        },
+      },
+      onExecution,
+    });
+    const unownedRes = await invokeApi(unownedApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(unownedRes.status).toBe(403);
+    expect(unownedRes.body.reasonCode).toBe("permission_denied");
+    expect(onExecution).not.toHaveBeenCalled();
+
+    // 2. Unsigned x-niop-external-actor-ref header tacked onto signed HTTP body is rejected at channel boundary.
+    const ownedApp = createNiopApiApp({
+      nodeEnv: "development",
+      authMode: "development",
+      channelSigningSecret: TEST_WEB_CHANNEL_SECRET,
+      capabilityRegistry: capRegistry,
+      tenantResourceResolver: {
+        async resolveResource({ tenantContext, proposedResourceId }) {
+          return {
+            allowed: true,
+            resourceId: proposedResourceId,
+            resourceTenantId: tenantContext.tenantId,
+          };
+        },
+      },
+      onExecution,
+    });
+    const smuggledMetaRes = await invokeApi(ownedApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+        "x-niop-external-actor-ref": "forged-actor-ref",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(smuggledMetaRes.status).toBe(401);
+    expect((smuggledMetaRes.body.error as { code: string }).code).toBe("authentication_required");
+    expect(onExecution).not.toHaveBeenCalled();
+
+    // 3. Valid request with matching exact resourceTenantId succeeds cleanly.
+    const validRes = await invokeApi(ownedApp, {
+      method: "POST",
+      url: "/v1/requests",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer dev-sim-user-demo",
+      },
+      body: { text: "Find the travel policy" },
+    });
+    expect(validRes.status).toBe(200);
+    expect(onExecution).toHaveBeenCalledTimes(1);
+  });
 });

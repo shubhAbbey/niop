@@ -11,6 +11,7 @@ import type {
   RoleDefinition,
   RolePermission,
   RoleScope,
+  RoleStatus,
 } from "@niop/core-contracts";
 import { deriveAssignRoleActorContext } from "./identity.js";
 import {
@@ -174,6 +175,8 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
   private readonly delegationRules = new Map<Identifier, Set<Identifier>>();
   private readonly auditSink: AuditSinkPort;
   private readonly defaultAuditSink?: InMemoryAuditSink;
+  private revisionCounter = 0;
+  private pendingMutations = 0;
 
   constructor(seed: InMemoryRbacSeed = {}) {
     if (seed.auditSink !== undefined) {
@@ -203,6 +206,14 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
     }
   }
 
+  get revision(): number {
+    return this.revisionCounter;
+  }
+
+  hasPendingMutationsSync(): boolean {
+    return this.pendingMutations > 0;
+  }
+
   getAuditEvents(): readonly AuditEvent[] {
     if (!this.defaultAuditSink) {
       return Object.freeze([]);
@@ -218,6 +229,21 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       throw new Error("duplicate_permission_definition");
     }
     this.permissions.set(permission.id, structuredClone(permission));
+    this.revisionCounter += 1;
+  }
+
+  revokePermission(permissionId: string): number {
+    if (!permissionId || !permissionId.trim()) {
+      throw new Error("invalid_permission_definition");
+    }
+    this.permissions.delete(permissionId);
+    for (let i = this.rolePermissions.length - 1; i >= 0; i -= 1) {
+      if (this.rolePermissions[i]?.permissionId === permissionId) {
+        this.rolePermissions.splice(i, 1);
+      }
+    }
+    this.revisionCounter += 1;
+    return this.revisionCounter;
   }
 
   getPermission(permissionId: string): PermissionDefinition | undefined {
@@ -236,6 +262,17 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       throw new Error("duplicate_role_definition");
     }
     this.roles.set(role.id, structuredClone(role));
+    this.revisionCounter += 1;
+  }
+
+  setRoleStatus(roleId: Identifier, status: RoleStatus): number {
+    const existing = this.roles.get(roleId);
+    if (!existing) {
+      throw new Error("unknown_role");
+    }
+    this.roles.set(roleId, { ...existing, status });
+    this.revisionCounter += 1;
+    return this.revisionCounter;
   }
 
   getRole(roleId: Identifier): RoleDefinition | undefined {
@@ -268,6 +305,7 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       allowed.add(targetRoleId);
     }
     this.delegationRules.set(rule.delegatorRoleId, allowed);
+    this.revisionCounter += 1;
   }
 
   grantRolePermission(entry: RolePermission): void {
@@ -288,7 +326,23 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
     );
     if (!alreadyGranted) {
       this.rolePermissions.push(structuredClone(entry));
+      this.revisionCounter += 1;
     }
+  }
+
+  revokeRolePermission(roleId: Identifier, permissionId: string, resourceTypeScope?: string): number {
+    for (let i = this.rolePermissions.length - 1; i >= 0; i -= 1) {
+      const rp = this.rolePermissions[i]!;
+      if (
+        rp.roleId === roleId &&
+        rp.permissionId === permissionId &&
+        (resourceTypeScope === undefined || rp.resourceTypeScope === resourceTypeScope)
+      ) {
+        this.rolePermissions.splice(i, 1);
+      }
+    }
+    this.revisionCounter += 1;
+    return this.revisionCounter;
   }
 
   private roleHasPermission(roleId: Identifier, permissionId: string, scopeType: RoleAssignmentScopeType): boolean {
@@ -565,6 +619,7 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
     }
 
     this.pendingAssignmentIds.add(normalizedAssignment.id);
+    this.pendingMutations += 1;
     try {
       const auditEvent = createRoleAssignmentAuditEvent(normalizedAssignment, verifiedActor, nowMs);
       try {
@@ -576,8 +631,10 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
         throw new Error("duplicate_role_assignment");
       }
       this.assignments.set(normalizedAssignment.id, structuredClone(normalizedAssignment));
+      this.revisionCounter += 1;
     } finally {
       this.pendingAssignmentIds.delete(normalizedAssignment.id);
+      this.pendingMutations = Math.max(0, this.pendingMutations - 1);
     }
   }
 
@@ -600,6 +657,7 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
       ...existing,
       revokedAt,
     });
+    this.revisionCounter += 1;
   }
 
   private getActiveAssignmentsForActor(tenantId: Identifier, actorId: Identifier, nowMs: number): RoleAssignment[] {
@@ -633,7 +691,15 @@ export class InMemoryRbacDirectory implements RbacDirectoryPort {
     return [...ids];
   }
 
+  evaluateRbacSync(input: PolicyEvaluationContext, nowMs: number = Date.now()): AuthorizationDecision {
+    return this.evaluateRbacCore(input, nowMs);
+  }
+
   async evaluateRbac(input: PolicyEvaluationContext, nowMs: number = Date.now()): Promise<AuthorizationDecision> {
+    return this.evaluateRbacCore(input, nowMs);
+  }
+
+  private evaluateRbacCore(input: PolicyEvaluationContext, nowMs: number = Date.now()): AuthorizationDecision {
     const { tenantContext, action, resourceTenantId } = input;
     if (!tenantContext.tenantId.trim() || !tenantContext.actorId.trim() || !resourceTenantId.trim()) {
       return {

@@ -8,5 +8,14 @@
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@niop/core-contracts": "workspace:*",
+    "@niop/storage-ports": "workspace:*",
+    "@niop/authorization": "workspace:*"
+  },
+  "devDependencies": {
+    "@niop/workflow-sdk": "workspace:*",
+    "@niop/module-sdk": "workspace:*"
   }
 }

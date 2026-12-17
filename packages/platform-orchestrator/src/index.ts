@@ -21,6 +21,7 @@ export {
   MAX_CANONICAL_JSON_DEPTH,
   WebChannelAdapter,
   canonicalJsonStringify,
+  canonicalizeRawWebEventPayload,
   canonicalizeRequestEnvelope,
   collectForbiddenSecurityFields,
   createNormalizedEnvelopeSignatureHeaders,
