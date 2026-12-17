@@ -1,6 +1,6 @@
 # ADR-009: Ephemeral In-Memory Persistence, Tenant Isolation, and Process-Local Background Execution
 
-**Status:** `IMPLEMENTED — PENDING INDEPENDENT RE-REVIEW AND EXPLICIT OWNER ACCEPTANCE` (Cycle 8 Workstreams A–E completed over Owner-Approved Option 1; ADR-008 Option A preserved; M1-09 unaccepted)
+**Status:** `ACCEPTED (2026-12-17)` (Cycles 0–8 implemented, independently reviewed, and explicitly accepted by owner; bounded by ADR-008 Option A; M1-10 not started)
 **Date:** 2026-12-17
 **Supersedes / Amends:** Extends [ADR-008](./ADR-008-storage-abstraction.md) without weakening any ADR-008 constraint; leaves ADR-008A and ADR-008B unchanged.
 
@@ -66,8 +66,9 @@ The workspace architecture gate (`tests/architecture.test.ts`) continues to enfo
 
 ---
 
-## 4. Deferred Durable Adapter Path & Consequences
+## 4. Owner Acceptance, Deferred Durable Adapter Path & Consequences
 
+- **Formal Owner Acceptance (`2026-12-17`):** Explicitly accepted by the project owner on `2026-12-17` (`test_dev` HEAD `41dde25d1632705ab53e6024cb99fc52cd0c7abe`; formal record: `specs/reports/M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md`).
 - Durable persistence, cross-process locking, distributed queues/schedulers, and live production connectors remain deferred to M1-14 under ADR-008 Option A.
 - External/remote asynchronous IdPs and PDPs without in-process synchronous fencing oracles fail closed for M1-09 privileged system workers (`authoritative_authorization_fencing_required` / `authoritative_identity_fencing_required`); cross-service distributed commit fencing requires M1-14 durable transactional stores or short-lived cryptographically bounded leases.
 - Production mode rejects ephemeral adapters/executors unconditionally (`STO-004`).

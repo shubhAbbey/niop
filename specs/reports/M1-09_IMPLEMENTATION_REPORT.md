@@ -1,10 +1,11 @@
 # NIOP MVP-1 — M1-09 Implementation Report
 ## Storage Abstraction, In-Memory Persistence, and Background Execution
 
-**Status:** `IMPLEMENTED — PENDING INDEPENDENT RE-REVIEW AND EXPLICIT OWNER ACCEPTANCE` (Owner-Approved Option 1 + Cycle 8 C8-01..C8-04 Hardening Completed; M1-09 unaccepted)
-**Milestone:** M1-09 (Plan B — Updated through Corrective Cycle 8)
+**Status:** `ACCEPTED — EXPLICIT OWNER ACCEPTANCE RECEIVED (2026-12-17)` (Closed following Cycle 8 independent review; ADR-008 Option A preserved; M1-10 not started)
+**Milestone:** M1-09 (Plan B — Final Closeout through Corrective Cycle 8)
 **Branch:** `test_dev`
-**Baseline HEAD:** `42ef9472255b3ef9117600c3338be6beef784b66`
+**Authorized Closure HEAD:** `41dde25d1632705ab53e6024cb99fc52cd0c7abe` (Parent pre-commit baseline: `42ef9472255b3ef9117600c3338be6beef784b66`)
+**Acceptance Date & Formal Record:** `2026-12-17` — [M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/reports/M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md)
 **Working-Tree Context:** Implements M1-09 inside `@niop/storage-ports` (`packages/storage-ports`) with exclusive trusted application bootstrap integration inside `apps/api` (`apps/api/src/storage-composition.ts`, `apps/api/src/main.ts`, `apps/api/scripts/build-api.mjs`) cleanly atop accepted M1-06–M1-08 baselines, plus owner-approved minimum additive Option-1 fencing contracts across `packages/core-contracts/src/index.ts` and `packages/authorization/src/{identity,rbac,policy}.ts`. All remaining 53/57 protected Cycle 6 baseline entries (`apps/api/src/main.ts` Cycle 4 hash, `packages/storage-ports/src/repository-ports.ts`, `packages/authorization/src/{index,trusted-context}.ts`, `packages/module-sdk/*`, `packages/agent-sdk/*`, `packages/workflow-sdk/*`, `packages/integration-sdk/*`, `packages/platform-orchestrator/*`, `tests/architecture.test.ts`, and all 7 prior M1-09 Cycle 0–6 review ZIPs) remain preserved byte-for-byte unchanged. M1-10 through M1-14 were NOT started.
 
 ---
@@ -53,4 +54,4 @@ Executed cleanly after final edits (`scratch/m109_c8_verification.log`), with ze
 
 - **Not Production-Ready:** All persistence, outbox/queue state, idempotency entries, and background tasks remain strictly in-memory and process-local (`durability: "ephemeral"`) under ADR-008 Option A.
 - **External / Remote Async Providers Fail Closed:** Remote/asynchronous IdPs or PDPs that do not provide NIOP's synchronous fencing oracle are rejected fail-closed for privileged system workers (`authoritative_authorization_fencing_required` / `authoritative_identity_fencing_required`); cross-process/distributed fencing remains deferred to M1-14 durable persistence.
-- **M1-09 Unaccepted:** Status remains `IMPLEMENTED — PENDING INDEPENDENT RE-REVIEW AND EXPLICIT OWNER ACCEPTANCE`.
+- **M1-09 Formal Owner Acceptance (`2026-12-17`):** Explicitly accepted by owner following Corrective Cycle 8 independent review. Final acceptance record and artifact SHA-256 inventory are recorded in [M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/reports/M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md). M1-10 has **not** started and is **not** authorized.

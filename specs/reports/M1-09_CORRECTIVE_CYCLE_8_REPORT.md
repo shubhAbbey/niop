@@ -1,6 +1,8 @@
 # NIOP MVP-1 — M1-09 Corrective Cycle 8 Report
 ## Identity Resolver Fencing, Lifecycle Generation Safety, Actor Identity Integrity & Independent Package Installation
 
+> **Formal Closure Note (2026-12-17):** Following independent review of this Cycle 8 submission (`167D4F9A6A650AB2E8BA4C455089D1E3D150AE72B6ADE46E07D26775FBE3D487`), the owner issued explicit `ACCEPT` on **2026-12-17**. Formal closeout is recorded in [M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md](file:///C:/Users/Shubham/OneDrive/Desktop/NIOP/niop-mvp1/specs/reports/M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md). Historical Cycle 8 evidence remains preserved below verbatim.
+
 **Final Status:** `IMPLEMENTED — PENDING INDEPENDENT RE-REVIEW AND EXPLICIT OWNER ACCEPTANCE`
 **Milestone:** M1-09 — Storage Abstraction, In-Memory Persistence, and Background Execution
 **Cycle:** Corrective Cycle 8
