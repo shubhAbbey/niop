@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "name": "Intent Classifier",
   "purpose": "Classify request intent only; no business-action tools.",
+  "description": "Tool-free semantic intent classifier routing NIOP requests to authoritative capability definitions.",
   "capabilities": [
     "intent.classify"
   ],
@@ -12,6 +13,13 @@
   "allowedToolIds": [],
   "inputSchemaId": "intent.input.v1",
   "outputSchemaId": "intent.output.v1",
+  "modelProfileRef": "niop-mock-profile",
+  "promptId": "intent-classify",
+  "promptVersion": "1.0.0",
   "maxExecutionMs": 3000,
-  "status": "draft"
+  "maxInputBytes": 4096,
+  "maxOutputBytes": 2048,
+  "maxTokens": 256,
+  "concurrencyBudget": 8,
+  "status": "approved"
 }

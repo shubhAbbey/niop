@@ -1,0 +1,105 @@
+{
+  "id": "knowledge-query",
+  "version": "0.1.0",
+  "owner": "knowledge-assistant",
+  "initialStepId": "retrieve_acl_knowledge",
+  "inputSchema": {
+    "type": "object",
+    "required": [
+      "question"
+    ],
+    "properties": {
+      "question": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2000
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": [
+      "outcome",
+      "answer",
+      "citations"
+    ],
+    "properties": {
+      "outcome": {
+        "type": "string"
+      },
+      "answer": {
+        "type": "string"
+      },
+      "citations": {
+        "type": "array"
+      }
+    },
+    "additionalProperties": true
+  },
+  "steps": [
+    {
+      "id": "retrieve_acl_knowledge",
+      "type": "transform",
+      "name": "ACL-Scoped Untrusted Knowledge Retrieval",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "synthesize_answer",
+      "type": "agent",
+      "name": "Bounded Knowledge Synthesis",
+      "targetRef": "knowledge-agent",
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "completed",
+      "type": "end",
+      "name": "Knowledge Query Completed"
+    }
+  ],
+  "transitions": [
+    {
+      "from": "retrieve_acl_knowledge",
+      "to": "synthesize_answer"
+    },
+    {
+      "from": "synthesize_answer",
+      "to": "completed"
+    }
+  ],
+  "requiredCapabilities": [
+    {
+      "moduleId": "knowledge-assistant",
+      "capability": "knowledge.query"
+    }
+  ],
+  "requiredPermissions": [
+    "knowledge.read"
+  ],
+  "retryPolicy": {
+    "maxAttempts": 1,
+    "initialBackoffMs": 100,
+    "maxBackoffMs": 100,
+    "backoffMultiplier": 1,
+    "jitterRatio": 0,
+    "retryableErrorCodes": []
+  },
+  "timeoutPolicy": {
+    "maxDurationMs": 30000,
+    "maxStepDurationMs": 15000,
+    "maxWaitDurationMs": 15000
+  },
+  "cancellationPolicy": {
+    "allowCancelWhenRunning": true,
+    "allowCancelWhenWaiting": true,
+    "compensationRequired": false
+  },
+  "approvalPolicy": {
+    "required": false,
+    "highImpactActionsRequireApproval": false,
+    "bindActionDigest": false
+  },
+  "allowCycles": false,
+  "status": "approved"
+}

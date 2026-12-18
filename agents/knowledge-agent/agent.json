@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "name": "Knowledge Agent",
   "purpose": "Answer using permission-filtered retrieved sources.",
+  "description": "Permission-aware knowledge synthesis worker producing cited answers or insufficient-evidence refusals from ACL-filtered snippets.",
   "capabilities": [
     "knowledge.query"
   ],
@@ -14,6 +15,13 @@
   ],
   "inputSchemaId": "knowledge.input.v1",
   "outputSchemaId": "knowledge.output.v1",
+  "modelProfileRef": "niop-mock-profile",
+  "promptId": "knowledge-qa",
+  "promptVersion": "1.0.0",
   "maxExecutionMs": 15000,
-  "status": "draft"
+  "maxInputBytes": 8192,
+  "maxOutputBytes": 4096,
+  "maxTokens": 512,
+  "concurrencyBudget": 4,
+  "status": "approved"
 }

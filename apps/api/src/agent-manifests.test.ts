@@ -50,28 +50,50 @@ function makeCtx(actorId: string, tenantId: string, correlationId: string): Tena
 }
 
 describe("M1-05 Repository agent manifests & end-to-end RBAC + entitlement + bounded agent gating", () => {
-  it("audits repository agent manifests honestly and fails closed when M1-05 required governance fields are absent", () => {
+  it("validates all four repository agent manifests against M1-05 governance rules and fails closed on tampered manifests", () => {
     const agentDirs = fs
       .readdirSync(path.join(REPO_ROOT, "agents"), { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name)
       .sort();
-    expect(agentDirs).toEqual(["document-agent", "intent-classifier", "knowledge-agent"]);
+    expect(agentDirs).toEqual(["document-agent", "intent-classifier", "it-support-agent", "knowledge-agent"]);
 
     for (const agentName of agentDirs) {
       const manifest = readJson<GovernedAgentManifestEnvelope>(`agents/${agentName}/agent.json`);
-      expect(manifest.status).toBe("draft");
+      expect(manifest.status).toBe("approved");
       const validation = validateAgentManifestStructure(manifest);
-      expect(validation.valid).toBe(false);
-      expect(validation.errors).toContain("missing_agent_description");
-      expect(validation.errors).toContain("missing_model_profile_ref");
-      expect(validation.errors).toContain("missing_prompt_id");
-      expect(validation.errors).toContain("invalid_prompt_version");
-      expect(validation.errors).toContain("invalid_max_input_bytes");
-      expect(validation.errors).toContain("invalid_max_output_bytes");
-      expect(validation.errors).toContain("invalid_max_tokens");
-      expect(validation.errors).toContain("invalid_concurrency_budget");
+      expect(validation.valid).toBe(true);
+      expect(validation.errors).toEqual([]);
+      expect(validation.digest).toMatch(/^[0-9a-f]{64}$/);
+      if (agentName !== "knowledge-agent") {
+        expect(manifest.allowedToolIds).toEqual([]);
+      }
     }
+
+    // Negative check: incomplete or tampered manifests fail closed.
+    const incomplete = validateAgentManifestStructure({
+      id: "broken-agent",
+      version: "0.1.0",
+      name: "Broken",
+      capabilities: ["intent.classify"],
+      requiredPermissions: [],
+      allowedToolIds: [],
+      inputSchemaId: "broken.input.v1",
+      outputSchemaId: "broken.output.v1",
+      maxExecutionMs: 1000,
+    });
+    expect(incomplete.valid).toBe(false);
+    expect(incomplete.errors).toContain("missing_model_profile_ref");
+    expect(incomplete.errors).toContain("missing_prompt_id");
+    expect(incomplete.errors).toContain("invalid_max_tokens");
+
+    const baseSupport = readJson<GovernedAgentManifestEnvelope>("agents/it-support-agent/agent.json");
+    const tampered = validateAgentManifestStructure({
+      ...baseSupport,
+      bypassBroker: true,
+    } as unknown as GovernedAgentManifestEnvelope);
+    expect(tampered.valid).toBe(false);
+    expect(tampered.errors).toContain("forbidden_self_grant_field:bypassBroker");
   });
 
   it("gates bounded agent execution behind real M1-03 RBAC, M1-04 entitlement, and M1-05 catalog/tool boundaries", async () => {
@@ -138,6 +160,7 @@ describe("M1-05 Repository agent manifests & end-to-end RBAC + entitlement + bou
         permissionCatalog: { hasPermission: (p) => knowledgeModuleManifest.requiredPermissions.includes(p) },
         packageCatalog: { getPackageVersion: () => "0.1.0" },
         agentResolver: { hasApprovedAgent: (id) => id === "knowledge-agent" },
+        workflowResolver: { hasApprovedWorkflow: (wfId) => wfId === "knowledge-query" },
       },
     });
     const entitlements = new TenantEntitlementManager({ catalog: moduleCatalog, authorizationService: rbacAuth });
@@ -150,6 +173,7 @@ describe("M1-05 Repository agent manifests & end-to-end RBAC + entitlement + bou
         permissionCatalog: { hasPermission: (p) => knowledgeModuleManifest.requiredPermissions.includes(p) },
         packageCatalog: { getPackageVersion: () => "0.1.0" },
         agentResolver: { hasApprovedAgent: (id) => id === "knowledge-agent" },
+        workflowResolver: { hasApprovedWorkflow: (wfId) => wfId === "knowledge-query" },
       },
       configSchemaRegistry: new InMemoryConfigSchemaRegistry(),
     });

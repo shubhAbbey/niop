@@ -1,13 +1,12 @@
 # NIOP MVP-1 — M1-08 Implementation Report (Tool Broker, Integrations and Approval Engine)
 
-- **Date:** 2026-12-16
+- **Date:** 2026-12-16 (Acceptance Reconciled 2026-12-17 under Owner Decision D1)
 - **Milestone:** M1-08 — Tool Broker, Integrations and Approval Engine (Canonical Phase 6)
 - **Repository:** `shubhAbbey/niop` (`C:\Users\Shubham\OneDrive\Desktop\NIOP\niop-mvp1`)
 - **Branch:** `test_dev`
-- **Base Committed `HEAD`:** `42ef9472255b3ef9117600c3338be6beef784b66`
-- **Current `HEAD`:** `42ef9472255b3ef9117600c3338be6beef784b66` (zero commits, amends, pushes, or Git history mutations executed)
+- **Base Committed `HEAD`:** `42ef9472255b3ef9117600c3338be6beef784b66` (reconciled without code changes at `41dde25d1632705ab53e6024cb99fc52cd0c7abe`)
 - **Upstream Dependencies:** M1-00–M1-06 and M1-07 (accepted 2026-12-16) preserved byte-for-byte without modification.
-- **Status:** **IMPLEMENTED — PENDING INDEPENDENT RE-REVIEW AND EXPLICIT OWNER ACCEPTANCE**
+- **Status:** **ACCEPTED (Following Corrective Cycle 6 — Reconciled 2026-12-17 per Owner Decision D1; historical M1-08 code/tests preserved untouched)**
 
 ---
 
@@ -94,5 +93,4 @@
 - **No Production External Connectors:** Only mock adapters and generic contracts (`WebhookVerifierPort`, `SecretProviderPort`, `IntegrationAdapter`) are provided; production SaaS/ERP integrations require explicit credentials, consent, and M1-10+ scope authorization.
 - **No HTTP Endpoints / Approval Inbox UI in M1-08:** API routes and Employee Portal / Approval Inbox UIs remain scheduled for M1-10–M1-13.
 
-**Recommendation:** **Ready for independent source & security review.**
-**Status:** **IMPLEMENTED — PENDING INDEPENDENT RE-REVIEW AND EXPLICIT OWNER ACCEPTANCE**
+**Acceptance Status:** **ACCEPTED following Corrective Cycle 6 (`M1-08_CORRECTIVE_CYCLE_6_REPORT.md` / `M1-08-CORRECTIVE-CYCLE-6-REVIEW.zip`, SHA-256 `8C552ABC422A4FA8624CF4C89B4DEB61F22E2FEE87774DD87F27ADBCB7F1C175`) — reconciled `2026-12-17` per Owner Decision D1 without reopening M1-08 implementation.**

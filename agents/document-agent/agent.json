@@ -3,17 +3,23 @@
   "version": "0.1.0",
   "name": "Document Agent",
   "purpose": "Extract structured data from validated documents and return confidence values.",
+  "description": "Bounded structured document extraction worker emitting per-field confidence and source spans with zero direct export authority.",
   "capabilities": [
     "documents.extract"
   ],
   "requiredPermissions": [
     "documents.extract"
   ],
-  "allowedToolIds": [
-    "document.extract"
-  ],
+  "allowedToolIds": [],
   "inputSchemaId": "document.input.v1",
   "outputSchemaId": "document.output.v1",
+  "modelProfileRef": "niop-mock-profile",
+  "promptId": "document-extract",
+  "promptVersion": "1.0.0",
   "maxExecutionMs": 30000,
-  "status": "draft"
+  "maxInputBytes": 16384,
+  "maxOutputBytes": 8192,
+  "maxTokens": 512,
+  "concurrencyBudget": 4,
+  "status": "approved"
 }

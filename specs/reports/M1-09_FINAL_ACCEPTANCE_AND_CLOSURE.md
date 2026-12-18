@@ -102,7 +102,20 @@ All 21 review ZIP archives in `artifacts/reviews/` passed `zipfile.testzip()`, f
 | `niop-storage-ports-0.1.0.tgz` | `33,309` | `19EF072843D8FCC488C7EE6D3FE18602C63A95A95C87205670765055521A84D7` | Verified (`12` members) |
 | `M1-06-cycle2.patch` (preserved) | Preserved | `C63DF05F61D7715A06CE5695F7E19578C1CCC8D02759F215DE95362EEBB7C1BD` | Preserved intact |
 
-All M1-01–M1-08 runtime files and all M1-09 Cycle 8 runtime/test files remain **unmodified** relative to committed baseline `41dde25d1632705ab53e6024cb99fc52cd0c7abe`. Closeout modifications are strictly limited to governance documentation (`M1-09_IMPLEMENTATION_REPORT.md`, `M1-09_CORRECTIVE_CYCLE_7_REPORT.md` closure banner, `M1-09_CORRECTIVE_CYCLE_8_REPORT.md` closure banner, `ADR-009-in-memory-persistence-and-background-execution.md`, `NIOP_MVP1_REQUIREMENT_TRACEABILITY.md`, `M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md`, and the separate `M1-10_PREFLIGHT_ARCHITECTURE_AND_IMPLEMENTATION_PLAN.md`).
+### Verified Repository & Working-Tree Inventory (Reconciled `2026-12-17` atop `test_dev` `HEAD` `00a40a01e18972ef70e276bbd967d908d889e1de`)
+
+Zero runtime/source files (`packages/**`, `apps/**`) were modified during closeout or D1–D5 reconciliation.
+- **Closeout Commit (`00a40a01e18972ef70e276bbd967d908d889e1de`, parent `41dde25d1632705ab53e6024cb99fc52cd0c7abe`):** Committed all M1-09 closeout docs (`ADR-009`, `M1-09_IMPLEMENTATION_REPORT.md`, Cycle 7/8 banners, `M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md`), preserved `M1-06-cycle2.patch` (`C63DF05F...`), all 21 review ZIPs + `niop-storage-ports-0.1.0.tgz` (`artifacts/reviews/`), and initial `M1-10_PREFLIGHT_ARCHITECTURE_AND_IMPLEMENTATION_PLAN.md`.
+- **Current Uncommitted Working-Tree Changes atop `00a40a01e18972ef70e276bbd967d908d889e1de` (Documentation & Governance Only):**
+
+| Git Status | Path | Purpose / Role |
+|---|---|---|
+| `M` | `specs/NIOP_MVP1_REQUIREMENT_TRACEABILITY.md` | Reconciled M1-07/M1-08 acceptance (`A` per D1), fixed `INT-003` formatting, updated M1-10 spec refs |
+| `M` | `specs/reports/M1-08_CORRECTIVE_CYCLE_6_REPORT.md` | Added non-destructive D1 M1-08 acceptance reconciliation banner |
+| `M` | `specs/reports/M1-08_IMPLEMENTATION_REPORT.md` | Reconciled M1-08 acceptance status per D1 (historical evidence & code untouched) |
+| `M` | `specs/reports/M1-09_FINAL_ACCEPTANCE_AND_CLOSURE.md` | Corrected working-tree & committed baseline inventory cleanly atop `00a40a0` |
+| `M` | `specs/reports/M1-10_PREFLIGHT_ARCHITECTURE_AND_IMPLEMENTATION_PLAN.md` | Recorded resolved Owner Decisions `D1–D5` & ready-for-authorization gate |
+| `??` | `specs/reports/M1-10_FINAL_IMPLEMENTATION_SPECIFICATION.md` | Finalized M1-10 implementation specification (implementation NOT started/authorized) |
 
 ---
 

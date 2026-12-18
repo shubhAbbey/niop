@@ -13,12 +13,14 @@
     "documents.extract",
     "documents.review"
   ],
-  "requiredIntegrations": [],
+  "requiredIntegrations": [
+    "mock-document-exporter"
+  ],
   "requiredAgents": [
     "document-agent"
   ],
   "requiredWorkflows": [
     "invoice-processing"
   ],
-  "status": "draft"
+  "status": "approved"
 }

@@ -1,7 +1,13 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "noEmit": true
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@niop/*": [
+        "./node_modules/@niop/*"
+      ]
+    }
   },
   "include": [
     "src/**/*.ts"

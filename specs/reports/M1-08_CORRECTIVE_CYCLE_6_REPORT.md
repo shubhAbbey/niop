@@ -1,5 +1,7 @@
 # NIOP MVP-1 — M1-08 Corrective Cycle 6 Report
 
+> **Acceptance Reconciliation Note (2026-12-17, Owner Decision D1):** Owner confirmed M1-08 was accepted following independent review of this Cycle 6 submission (`M1-08-CORRECTIVE-CYCLE-6-REVIEW.zip`, SHA-256 `8C552ABC422A4FA8624CF4C89B4DEB61F22E2FEE87774DD87F27ADBCB7F1C175`). Historical Cycle 6 status and evidence below remain preserved without modification or reopening of M1-08 implementation.
+
 - **Date:** 2026-12-16
 - **Milestone:** M1-08 — Tool Broker, Integrations and Approval Engine (Corrective Cycle 6 — Final Tool Authorization Linearization)
 - **Repository:** `shubhAbbey/niop` (`C:\Users\Shubham\OneDrive\Desktop\NIOP\niop-mvp1`)

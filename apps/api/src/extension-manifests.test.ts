@@ -52,6 +52,7 @@ describe("M1-04 NIOP module manifest validation & end-to-end readiness (ENT-001/
     "documents.upload",
     "documents.extract",
     "documents.review",
+    "helpdesk.ticket.triage",
     "helpdesk.ticket.create",
     "helpdesk.ticket.read",
     "helpdesk.ticket.assign",
@@ -63,6 +64,7 @@ describe("M1-04 NIOP module manifest validation & end-to-end readiness (ENT-001/
     "documents.upload",
     "documents.extract",
     "documents.review",
+    "helpdesk.ticket.triage",
     "helpdesk.ticket.create",
     "helpdesk.ticket.read",
     "helpdesk.ticket.assign",
@@ -83,7 +85,7 @@ describe("M1-04 NIOP module manifest validation & end-to-end readiness (ENT-001/
     },
   };
 
-  it("inspects and validates knowledge-assistant, document-intelligence, and it-helpdesk manifests against real repo dependencies", async () => {
+  it("validates knowledge-assistant, document-intelligence, and it-helpdesk manifests as approved M1-10 definitions and fails closed on missing dependencies", async () => {
     // OD-04 / OD-05: Workflow/Approvals are shared platform workflows, not separate installable modules.
     expect(repoModules.sort()).toEqual(["document-intelligence", "it-helpdesk", "knowledge-assistant"]);
 
@@ -91,22 +93,39 @@ describe("M1-04 NIOP module manifest validation & end-to-end readiness (ENT-001/
     const docIntelManifest = readJson<ModuleManifest>("modules/document-intelligence/module.json");
     const helpdeskManifest = readJson<ModuleManifest>("modules/it-helpdesk/module.json");
 
+    expect(knowledgeManifest.status).toBe("approved");
+    expect(docIntelManifest.status).toBe("approved");
+    expect(helpdeskManifest.status).toBe("approved");
+
     expect(validateManifestStructure(knowledgeManifest).valid).toBe(true);
     expect(validateManifestStructure(docIntelManifest).valid).toBe(true);
     expect(validateManifestStructure(helpdeskManifest).valid).toBe(true);
 
-    // knowledge-assistant: knowledge-agent exists; capabilities, permissions & dependencies pass.
+    // All three installable NIOP modules now pass capability, permission, agent, and workflow resolution.
     const knowledgeValidation = await validateExtensionManifest(knowledgeManifest, repoValidationPorts);
     expect(knowledgeValidation.valid).toBe(true);
 
-    // document-intelligence: document-agent and invoice-processing exist; capabilities, permissions & dependencies pass.
     const docValidation = await validateExtensionManifest(docIntelManifest, repoValidationPorts);
     expect(docValidation.valid).toBe(true);
 
-    // it-helpdesk: declares requiredAgents: ["it-support-agent"] which does NOT exist in agents/ -> must fail closed!
     const helpdeskValidation = await validateExtensionManifest(helpdeskManifest, repoValidationPorts);
-    expect(helpdeskValidation.valid).toBe(false);
-    expect(helpdeskValidation.errors).toContain("unknown_agent_reference:it-support-agent");
+    expect(helpdeskValidation.valid).toBe(true);
+
+    // Negative check: missing required agent or self-grant field still fails closed.
+    const brokenManifest: ModuleManifest = {
+      ...helpdeskManifest,
+      requiredAgents: ["nonexistent-agent"],
+    };
+    const brokenResult = await validateExtensionManifest(brokenManifest, repoValidationPorts);
+    expect(brokenResult.valid).toBe(false);
+    expect(brokenResult.errors).toContain("unknown_agent_reference:nonexistent-agent");
+
+    const selfGrantResult = await validateExtensionManifest(
+      { ...knowledgeManifest, autoApprove: true } as unknown as ModuleManifest,
+      repoValidationPorts
+    );
+    expect(selfGrantResult.valid).toBe(false);
+    expect(selfGrantResult.errors).toContain("forbidden_self_grant_field:autoApprove");
   });
 
   it("never treats manifest status as runtime readiness and enforces real M1-03 RBAC + M1-04 entitlement/lifecycle + orchestrator gating", async () => {

@@ -1,0 +1,25 @@
+{
+  "id": "it-support-agent",
+  "version": "0.1.0",
+  "name": "IT Support Agent",
+  "purpose": "Triage IT helpdesk requests using ACL-filtered knowledge suggestions without mutating tickets.",
+  "description": "Bounded IT helpdesk triage worker classifying category, urgency, SLA tier, and ACL knowledge suggestions with zero direct ticket or approval mutation authority.",
+  "capabilities": [
+    "helpdesk.ticket.triage"
+  ],
+  "requiredPermissions": [
+    "helpdesk.ticket.read"
+  ],
+  "allowedToolIds": [],
+  "inputSchemaId": "it-support.input.v1",
+  "outputSchemaId": "it-support.output.v1",
+  "modelProfileRef": "niop-mock-profile",
+  "promptId": "it-support-triage",
+  "promptVersion": "1.0.0",
+  "maxExecutionMs": 15000,
+  "maxInputBytes": 8192,
+  "maxOutputBytes": 4096,
+  "maxTokens": 512,
+  "concurrencyBudget": 4,
+  "status": "approved"
+}

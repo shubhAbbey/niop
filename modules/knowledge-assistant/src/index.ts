@@ -1,0 +1,20 @@
+export {
+  createAuthoritativeRbacRoleResolver,
+  InMemoryKnowledgeIndex,
+  KnowledgeAssistantService,
+  KnowledgeIngestionService,
+  KnowledgeModuleError,
+  sanitizeUntrustedSnippetText,
+  wrapUntrustedKnowledgeContent,
+  type AuthoritativeRoleResolutionResult,
+  type AuthoritativeRoleResolverPort,
+  type BoundedKnowledgeSynthesisPort,
+  type KnowledgeAclSpec,
+  type KnowledgeChunkRecord,
+  type KnowledgeCitation,
+  type KnowledgeDocumentChunkInput,
+  type KnowledgeQueryResponse,
+  type KnowledgeSearchMatch,
+  type KnowledgeSourceIngestInput,
+} from "./knowledge-service.js";
+export { MockKnowledgeSourceAdapter } from "./mock-source-fixture.js";

@@ -1,15 +1,229 @@
 {
   "id": "it-ticket-resolution",
   "version": "0.1.0",
+  "owner": "it-helpdesk",
+  "initialStepId": "intake_normalize",
+  "inputSchema": {
+    "type": "object",
+    "required": [
+      "subject",
+      "description"
+    ],
+    "properties": {
+      "subject": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "description": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4000
+      },
+      "requesterDepartment": {
+        "type": "string",
+        "maxLength": 128
+      },
+      "urgencyHint": {
+        "type": "string",
+        "maxLength": 32
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": [],
+    "properties": {
+      "outcome": {
+        "type": "string"
+      },
+      "ticketId": {
+        "type": "string"
+      },
+      "assignedTeam": {
+        "type": "string"
+      },
+      "mode": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": true
+  },
   "steps": [
-    "receive_request",
-    "classify",
-    "search_knowledge",
-    "suggest_resolution",
-    "create_or_update_ticket_if_authorized",
-    "assign",
-    "notify",
-    "complete"
+    {
+      "id": "intake_normalize",
+      "type": "transform",
+      "name": "Normalize Helpdesk Intake Metadata",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "triage_ticket",
+      "type": "agent",
+      "name": "Bounded IT Support Triage and ACL Suggestions",
+      "targetRef": "it-support-agent",
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "triage_decision",
+      "type": "condition",
+      "name": "Triage Routing Decision",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "human_triage_wait",
+      "type": "wait",
+      "name": "Human Helpdesk Escalation Review",
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 30000
+    },
+    {
+      "id": "triage_wait_outcome",
+      "type": "condition",
+      "name": "Escalation Review Outcome",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "privileged_approval",
+      "type": "approval",
+      "name": "Privileged ITSM Action Approval",
+      "requiresApproval": true,
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 30000
+    },
+    {
+      "id": "create_ticket",
+      "type": "tool",
+      "name": "Brokered Mock Ticket Creation",
+      "targetRef": "helpdesk.ticket.create",
+      "idempotencyStrategy": "idempotency_key",
+      "timeoutMs": 15000,
+      "compensationHook": {
+        "compensationStepRef": "close_mock_ticket",
+        "reversible": true,
+        "description": "Close created mock helpdesk ticket on rollback."
+      }
+    },
+    {
+      "id": "assign_ticket",
+      "type": "tool",
+      "name": "Brokered Mock Ticket Assignment",
+      "targetRef": "helpdesk.ticket.assign",
+      "idempotencyStrategy": "idempotency_key",
+      "timeoutMs": 15000
+    },
+    {
+      "id": "resolved_suggest_only",
+      "type": "end",
+      "name": "Resolved Without Ticket Creation"
+    },
+    {
+      "id": "completed",
+      "type": "end",
+      "name": "Ticket Created and Assigned"
+    }
   ],
-  "status": "design"
+  "transitions": [
+    {
+      "from": "intake_normalize",
+      "to": "triage_ticket"
+    },
+    {
+      "from": "triage_ticket",
+      "to": "triage_decision"
+    },
+    {
+      "from": "triage_decision",
+      "to": "resolved_suggest_only",
+      "condition": "suggest_only"
+    },
+    {
+      "from": "triage_decision",
+      "to": "create_ticket",
+      "condition": "create_ticket"
+    },
+    {
+      "from": "triage_decision",
+      "to": "human_triage_wait",
+      "condition": "escalate_wait"
+    },
+    {
+      "from": "triage_decision",
+      "to": "privileged_approval",
+      "condition": "high_impact_approval"
+    },
+    {
+      "from": "human_triage_wait",
+      "to": "triage_wait_outcome"
+    },
+    {
+      "from": "triage_wait_outcome",
+      "to": "create_ticket",
+      "condition": "approved_ticket"
+    },
+    {
+      "from": "triage_wait_outcome",
+      "to": "resolved_suggest_only",
+      "condition": "closed_no_ticket"
+    },
+    {
+      "from": "privileged_approval",
+      "to": "create_ticket"
+    },
+    {
+      "from": "create_ticket",
+      "to": "assign_ticket"
+    },
+    {
+      "from": "assign_ticket",
+      "to": "completed"
+    }
+  ],
+  "requiredCapabilities": [
+    {
+      "moduleId": "it-helpdesk",
+      "capability": "helpdesk.ticket.read"
+    },
+    {
+      "moduleId": "it-helpdesk",
+      "capability": "helpdesk.ticket.create"
+    },
+    {
+      "moduleId": "it-helpdesk",
+      "capability": "helpdesk.ticket.assign"
+    }
+  ],
+  "requiredPermissions": [
+    "helpdesk.ticket.read",
+    "helpdesk.ticket.create",
+    "helpdesk.ticket.assign"
+  ],
+  "retryPolicy": {
+    "maxAttempts": 2,
+    "initialBackoffMs": 100,
+    "maxBackoffMs": 1000,
+    "backoffMultiplier": 2,
+    "jitterRatio": 0.1,
+    "retryableErrorCodes": [
+      "transient_timeout"
+    ]
+  },
+  "timeoutPolicy": {
+    "maxDurationMs": 120000,
+    "maxStepDurationMs": 20000,
+    "maxWaitDurationMs": 60000
+  },
+  "cancellationPolicy": {
+    "allowCancelWhenRunning": true,
+    "allowCancelWhenWaiting": true,
+    "compensationRequired": true
+  },
+  "approvalPolicy": {
+    "required": false,
+    "highImpactActionsRequireApproval": true,
+    "bindActionDigest": true
+  },
+  "allowCycles": false,
+  "status": "approved"
 }

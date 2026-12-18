@@ -32,6 +32,9 @@ importers:
       '@niop/core-contracts':
         specifier: workspace:*
         version: link:../../packages/core-contracts
+      '@niop/integration-sdk':
+        specifier: workspace:*
+        version: link:../../packages/integration-sdk
       '@niop/module-sdk':
         specifier: workspace:*
         version: link:../../packages/module-sdk
@@ -94,7 +97,7 @@ importers:
         version: link:../core-contracts
 
   packages/storage-ports:
-    dependencies:
+    devDependencies:
       '@niop/authorization':
         specifier: workspace:*
         version: link:../authorization

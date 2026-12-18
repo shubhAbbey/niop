@@ -1,19 +1,215 @@
 {
   "id": "invoice-processing",
   "version": "0.1.0",
+  "owner": "document-intelligence",
+  "initialStepId": "intake_validate",
+  "inputSchema": {
+    "type": "object",
+    "required": [
+      "documentId"
+    ],
+    "properties": {
+      "documentId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "poNumber": {
+        "type": "string",
+        "maxLength": 64
+      },
+      "vendorName": {
+        "type": "string",
+        "maxLength": 256
+      },
+      "amount": {
+        "type": "number",
+        "minimum": 0
+      },
+      "currency": {
+        "type": "string",
+        "maxLength": 8
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": [
+      "documentId"
+    ],
+    "properties": {
+      "documentId": {
+        "type": "string",
+        "minLength": 1
+      },
+      "outcome": {
+        "type": "string"
+      },
+      "exportId": {
+        "type": "string"
+      },
+      "mode": {
+        "type": "string"
+      },
+      "reviewDecision": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": true
+  },
   "steps": [
-    "receive",
-    "validate_file",
-    "extract_fields",
-    "validate_confidence",
-    "match_purchase_order",
-    "request_approval",
-    "wait_for_approval",
-    "revalidate_authorization",
-    "export_via_tool_broker",
-    "notify",
-    "complete"
+    {
+      "id": "intake_validate",
+      "type": "transform",
+      "name": "Validated Document Intake Checkpoint",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "extract_fields",
+      "type": "agent",
+      "name": "Bounded Invoice Extraction",
+      "targetRef": "document-agent",
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 30000
+    },
+    {
+      "id": "evaluate_confidence",
+      "type": "condition",
+      "name": "Confidence and Required-Field Evaluation",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "human_verification",
+      "type": "wait",
+      "name": "Human Extraction Verification Gate",
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 30000
+    },
+    {
+      "id": "review_gate",
+      "type": "condition",
+      "name": "Human Verification Outcome Check",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "approve_export",
+      "type": "approval",
+      "name": "Formal High-Impact Export Approval",
+      "requiresApproval": true,
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 30000
+    },
+    {
+      "id": "export_invoice",
+      "type": "tool",
+      "name": "Brokered Mock Invoice Export",
+      "targetRef": "document.export",
+      "idempotencyStrategy": "idempotency_key",
+      "timeoutMs": 15000,
+      "compensationHook": {
+        "compensationStepRef": "revert_invoice_export",
+        "reversible": true,
+        "description": "Cancel or reverse mock exported invoice record on compensation."
+      }
+    },
+    {
+      "id": "completed",
+      "type": "end",
+      "name": "Invoice Export Completed"
+    },
+    {
+      "id": "ended_rejected",
+      "type": "end",
+      "name": "Invoice Verification Rejected"
+    }
   ],
-  "highImpactActionsRequireApproval": true,
-  "status": "design"
+  "transitions": [
+    {
+      "from": "intake_validate",
+      "to": "extract_fields"
+    },
+    {
+      "from": "extract_fields",
+      "to": "evaluate_confidence"
+    },
+    {
+      "from": "evaluate_confidence",
+      "to": "human_verification",
+      "condition": "needs_verification"
+    },
+    {
+      "from": "evaluate_confidence",
+      "to": "approve_export",
+      "condition": "high_confidence"
+    },
+    {
+      "from": "human_verification",
+      "to": "review_gate"
+    },
+    {
+      "from": "review_gate",
+      "to": "approve_export",
+      "condition": "verified"
+    },
+    {
+      "from": "review_gate",
+      "to": "ended_rejected",
+      "condition": "rejected"
+    },
+    {
+      "from": "approve_export",
+      "to": "export_invoice"
+    },
+    {
+      "from": "export_invoice",
+      "to": "completed"
+    }
+  ],
+  "requiredCapabilities": [
+    {
+      "moduleId": "document-intelligence",
+      "capability": "documents.upload"
+    },
+    {
+      "moduleId": "document-intelligence",
+      "capability": "documents.extract"
+    },
+    {
+      "moduleId": "document-intelligence",
+      "capability": "documents.review"
+    }
+  ],
+  "requiredPermissions": [
+    "documents.upload",
+    "documents.extract",
+    "documents.review"
+  ],
+  "retryPolicy": {
+    "maxAttempts": 2,
+    "initialBackoffMs": 100,
+    "maxBackoffMs": 1000,
+    "backoffMultiplier": 2,
+    "jitterRatio": 0.1,
+    "retryableErrorCodes": [
+      "transient_timeout"
+    ]
+  },
+  "timeoutPolicy": {
+    "maxDurationMs": 120000,
+    "maxStepDurationMs": 30000,
+    "maxWaitDurationMs": 60000
+  },
+  "cancellationPolicy": {
+    "allowCancelWhenRunning": true,
+    "allowCancelWhenWaiting": true,
+    "compensationRequired": true
+  },
+  "approvalPolicy": {
+    "required": true,
+    "highImpactActionsRequireApproval": true,
+    "bindActionDigest": true
+  },
+  "allowCycles": false,
+  "status": "approved"
 }

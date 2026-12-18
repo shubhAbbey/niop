@@ -1,18 +1,154 @@
 {
   "id": "purchase-approval",
   "version": "0.1.0",
+  "owner": "platform-orchestrator",
+  "initialStepId": "validate_request",
+  "inputSchema": {
+    "type": "object",
+    "required": [
+      "requestId",
+      "vendorName",
+      "amount"
+    ],
+    "properties": {
+      "requestId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "vendorName": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      },
+      "amount": {
+        "type": "number",
+        "minimum": 0
+      },
+      "costCenter": {
+        "type": "string",
+        "maxLength": 64
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": [
+      "requestId",
+      "purchaseOrderId",
+      "mode"
+    ],
+    "properties": {
+      "requestId": {
+        "type": "string",
+        "minLength": 1
+      },
+      "purchaseOrderId": {
+        "type": "string",
+        "minLength": 1
+      },
+      "mode": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "additionalProperties": true
+  },
   "steps": [
-    "receive_request",
-    "validate_request",
-    "collect_quotes",
-    "extract_quote_data",
-    "compare_quotes",
-    "manager_approval",
-    "finance_approval",
-    "generate_purchase_request",
-    "notify",
-    "complete"
+    {
+      "id": "validate_request",
+      "type": "transform",
+      "name": "Validate Purchase Request Inputs",
+      "idempotencyStrategy": "read_only"
+    },
+    {
+      "id": "manager_approval",
+      "type": "approval",
+      "name": "Manager Purchase Approval",
+      "requiresApproval": true,
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 30000
+    },
+    {
+      "id": "finance_approval",
+      "type": "approval",
+      "name": "Finance Purchase Approval",
+      "requiresApproval": true,
+      "idempotencyStrategy": "read_only",
+      "timeoutMs": 30000
+    },
+    {
+      "id": "submit_purchase_request",
+      "type": "tool",
+      "name": "Brokered Purchase Request Submission",
+      "targetRef": "purchase.request.submit",
+      "idempotencyStrategy": "idempotency_key",
+      "timeoutMs": 15000,
+      "compensationHook": {
+        "compensationStepRef": "cancel_purchase_request",
+        "reversible": true,
+        "description": "Cancel mock purchase request on compensation."
+      }
+    },
+    {
+      "id": "completed",
+      "type": "end",
+      "name": "Purchase Request Approved and Submitted"
+    }
   ],
-  "highImpactActionsRequireApproval": true,
-  "status": "design"
+  "transitions": [
+    {
+      "from": "validate_request",
+      "to": "manager_approval"
+    },
+    {
+      "from": "manager_approval",
+      "to": "finance_approval"
+    },
+    {
+      "from": "finance_approval",
+      "to": "submit_purchase_request"
+    },
+    {
+      "from": "submit_purchase_request",
+      "to": "completed"
+    }
+  ],
+  "requiredCapabilities": [
+    {
+      "moduleId": "document-intelligence",
+      "capability": "documents.review"
+    }
+  ],
+  "requiredPermissions": [
+    "purchase.request.submit"
+  ],
+  "retryPolicy": {
+    "maxAttempts": 2,
+    "initialBackoffMs": 100,
+    "maxBackoffMs": 1000,
+    "backoffMultiplier": 2,
+    "jitterRatio": 0.1,
+    "retryableErrorCodes": [
+      "transient_timeout"
+    ]
+  },
+  "timeoutPolicy": {
+    "maxDurationMs": 120000,
+    "maxStepDurationMs": 30000,
+    "maxWaitDurationMs": 60000
+  },
+  "cancellationPolicy": {
+    "allowCancelWhenRunning": true,
+    "allowCancelWhenWaiting": true,
+    "compensationRequired": true
+  },
+  "approvalPolicy": {
+    "required": true,
+    "highImpactActionsRequireApproval": true,
+    "bindActionDigest": true
+  },
+  "allowCycles": false,
+  "status": "approved"
 }
